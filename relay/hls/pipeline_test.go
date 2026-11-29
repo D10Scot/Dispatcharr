@@ -738,6 +738,16 @@ func TestAConnectionTooShortToProbeIsSkipped(t *testing.T) {
 	withoutVideo := file(t, "probe-audio.json", []byte(probeAudioOnly))
 	video := file(t, "v.mp4", videoStream(0, 2, 50))
 	p := h.startWith(probeVideoOnly, func(c *Config) {
+		// Not the harness's 300 ms. Every boundary is in the ring before
+		// Start, so each generation's feed ends at once and its exit grace
+		// starts running at the spawn, not when the stand-in is up: a test
+		// binary that takes longer than the grace to exec (-race, a loaded
+		// host) is killed before it logs its spawn or writes an init, and the
+		// pipeline moves on to the next boundary as it should. The count
+		// then reads 1, or generation 2 never publishes (#693). The stand-in
+		// exits at stdin EOF, so a long grace costs nothing on the pass
+		// path; a stand-in that did not exit would fail waitDone below.
+		c.ExitGrace = 30 * time.Second
 		c.ProbeCommand = func(gen int) (string, []string) {
 			json := withVideo
 			if gen == 1 {
@@ -761,7 +771,7 @@ func TestAConnectionTooShortToProbeIsSkipped(t *testing.T) {
 		t.Fatalf("generation 2 did not publish after the skipped generation 1:\n%s", playlist)
 	}
 	if n := relaytest.SpawnCount(h.spawnLog); n != 2 {
-		t.Fatalf("%d encoders spawned, want generations 0 and 2 only", n)
+		t.Fatalf("%d encoders spawned, want generations 0 and 2 only\n%s", n, h.logs.String())
 	}
 }
 
