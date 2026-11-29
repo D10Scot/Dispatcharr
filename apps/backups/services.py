@@ -352,10 +352,27 @@ def list_backups() -> list[dict]:
     return backups
 
 
+def resolve_backup_path(filename: str) -> Path:
+    """Return the path of a backup inside the backup directory.
+
+    The service owns this check so it does not depend on every caller
+    validating ``filename`` first. A name that carries a directory component,
+    or that normalises to a place outside the backup directory, raises
+    ValueError. A symlink placed in the directory is not followed, so deleting
+    it removes the link and never its target.
+    """
+    if not filename or os.path.basename(filename) != filename or filename in (".", ".."):
+        raise ValueError(f"Invalid backup filename: {filename!r}")
+    backup_dir = os.path.realpath(get_backup_dir())
+    candidate = os.path.normpath(os.path.join(backup_dir, filename))
+    if not candidate.startswith(backup_dir + os.sep):
+        raise ValueError(f"Invalid backup filename: {filename!r}")
+    return Path(candidate)
+
+
 def delete_backup(filename: str) -> None:
     """Delete a backup file."""
-    backup_dir = get_backup_dir()
-    backup_file = backup_dir / filename
+    backup_file = resolve_backup_path(filename)
 
     if not backup_file.exists():
         raise FileNotFoundError(f"Backup file not found: {filename}")
