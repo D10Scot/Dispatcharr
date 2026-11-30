@@ -354,7 +354,8 @@ func parkedWriters() (n int, sample string) {
 // ways (parkedWriters's own doc comment has the measurements) before this
 // test shipped in its tightened form.
 func TestStoppingAClientBlockedInAWriteRemovesItFromTheRegistry(t *testing.T) {
-	t.Parallel()
+	// Serial: parkedWriters reads a process-wide goroutine dump, so parallel
+	// tests' parked clients would satisfy its precondition and hollow the pin.
 	r := fanRig(t, relaytest.Config{}, nil)
 	first := r.tuneAs(t, "c-blocked-write", "client-a")
 	defer func() { _ = first.Body.Close() }()

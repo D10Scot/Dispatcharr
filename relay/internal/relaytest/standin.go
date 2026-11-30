@@ -32,15 +32,22 @@ import (
 // trampoline test,
 //
 //	func TestStandIn(t *testing.T) {
-//		if os.Getenv(StandInEnv) != "1" { return }
-//		os.Exit(RunStandIn(StandInArgs()))
+//		if args := StandInArgs(); args != nil {
+//			os.Exit(RunStandIn(args))
+//		}
 //	}
+//
+// (detection is by argv: StandInArgs is non-nil only in the re-executed
+// child, whose command line carries the "--" the parent put there. A
+// package that still detects through os.Getenv(StandInEnv) must set it with
+// t.Setenv, which panics under t.Parallel, so such a package cannot run its
+// tests in parallel.)
 //
 // and StandInCommand builds the (command, argv) pair that reaches it:
 // os.Args[0] with -test.run=^TestStandIn$ and the stand-in's own flags after
 // "--". The relay's spawn passes os.Environ() to the child exactly as
-// input/manager.py:839 passes os.environ, so a t.Setenv(StandInEnv, "1") in
-// the test is what turns the re-executed binary into the stand-in. This is
+// input/manager.py:839 passes os.environ, so the child inherits the
+// parent's environment; with argv detection nothing needs setting. This is
 // the shape os/exec's own tests use, and it needs no Python and no second
 // executable on PATH -- which also keeps the module free of anything that
 // could look like a second implementation of ffmpeg.
@@ -114,8 +121,10 @@ import (
 //	--ignore-stdin-eof       with --fd-file: after writing, stay alive whatever
 //	                         fd 0 does -- a generation that will not exit
 
-// StandInEnv is the environment variable that turns the re-executed test
-// binary into the stand-in.
+// StandInEnv is the environment variable older trampolines used to turn the
+// re-executed test binary into the stand-in. Packages that run tests in
+// parallel detect through StandInArgs() != nil instead, because t.Setenv is
+// incompatible with t.Parallel.
 const StandInEnv = "RELAY_STANDIN"
 
 // StandInCommand is the (command, argv) a fake control plane answers with to

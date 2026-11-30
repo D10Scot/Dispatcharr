@@ -1163,7 +1163,7 @@ func TestTheSweeperIsProcessWideAndOutlivesItsChannel(t *testing.T) {
 // Nit 10 of round 1: a pipeline released at zero stops off the request
 // goroutine, so a slow encoder's exit grace never delays a zap.
 func TestAPipelineReleasedAtZeroStopsOffTheRequestGoroutine(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts a 204 within ffmpeg.KillWait, which a loaded machine stretches.
 	f := newHLSFixture(t, modeStubborn, relaytest.HLSProbeJSON(true, true))
 	r := hlsRig(t, f, nil)
 	ts := r.tuneAs(t, "c-zero", "client-ts") // keeps the channel, so only the pipeline stops
