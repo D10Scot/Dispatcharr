@@ -1,8 +1,26 @@
 {
  "detail": null,
- "fetched_at": "2026-11-29T15:09:22+00:00",
+ "fetched_at": "2026-11-30T18:30:12+00:00",
  "kind": "issues",
  "records": [
+  {
+   "closed_at": null,
+   "created_at": "2026-11-30T09:32:58Z",
+   "id": 708,
+   "label_events": [
+    {
+     "at": "2026-11-30T09:32:59Z",
+     "event": "labeled",
+     "label": "agentic-workflows"
+    }
+   ],
+   "labels": [
+    "agentic-workflows"
+   ],
+   "state": "open",
+   "title": "[aw] Pull request review has no AI credits pricing for model (kimi-k3)",
+   "updated_at": "2026-11-30T10:19:10Z"
+  },
   {
    "closed_at": null,
    "created_at": "2026-11-25T14:13:29Z",
@@ -256,7 +274,7 @@
    "updated_at": "2026-11-16T19:54:35Z"
   },
   {
-   "closed_at": null,
+   "closed_at": "2026-11-30T09:37:36Z",
    "created_at": "2026-11-16T19:54:32Z",
    "id": 694,
    "label_events": [
@@ -275,12 +293,12 @@
     "needs-triage",
     "priority:p1"
    ],
-   "state": "open",
+   "state": "closed",
    "title": "[codeql] py/path-injection: Uncontrolled data used in path expression (apps/backups/services.py:366)",
-   "updated_at": "2026-11-16T19:54:32Z"
+   "updated_at": "2026-11-30T09:37:36Z"
   },
   {
-   "closed_at": null,
+   "closed_at": "2026-11-30T09:46:24Z",
    "created_at": "2026-11-13T21:41:07Z",
    "id": 693,
    "label_events": [
@@ -293,9 +311,9 @@
    "labels": [
     "needs-triage"
    ],
-   "state": "open",
+   "state": "closed",
    "title": "relay/hls: TestAConnectionTooShortToProbeIsSkipped flakes (\"1 encoders spawned, want generations 0 and 2 only\")",
-   "updated_at": "2026-11-13T21:41:07Z"
+   "updated_at": "2026-11-30T09:46:24Z"
   },
   {
    "closed_at": null,
@@ -346,7 +364,7 @@
    "updated_at": "2026-11-13T21:05:07Z"
   },
   {
-   "closed_at": null,
+   "closed_at": "2026-11-30T09:46:26Z",
    "created_at": "2026-11-13T20:58:26Z",
    "id": 690,
    "label_events": [
@@ -359,9 +377,9 @@
    "labels": [
     "needs-triage"
    ],
-   "state": "open",
+   "state": "closed",
    "title": "relay/httpapi: TestAnFMP4ClientOnAnUnhealthyStallIsDroppedAtTheKeepaliveCap can see the channel already unhealthy at its first look under load",
-   "updated_at": "2026-11-13T20:58:26Z"
+   "updated_at": "2026-11-30T09:46:26Z"
   },
   {
    "closed_at": "2026-11-13T21:07:41Z",

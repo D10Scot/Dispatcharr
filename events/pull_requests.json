@@ -1,8 +1,46 @@
 {
  "detail": null,
- "fetched_at": "2026-11-29T15:07:07+00:00",
+ "fetched_at": "2026-11-30T18:27:15+00:00",
  "kind": "pull_requests",
  "records": [
+  {
+   "additions": 105,
+   "author": "Dionmm",
+   "author_type": "User",
+   "changed_files": 4,
+   "closed_at": "2026-11-30T09:46:22Z",
+   "created_at": "2026-11-30T00:00:02Z",
+   "deletions": 6,
+   "files": [
+    "relay/hls/pipeline_test.go",
+    "relay/httpapi/fmp4_test.go",
+    "relay/internal/relaytest/upstream.go",
+    "relay/internal/relaytest/upstream_test.go"
+   ],
+   "head_ref": "overnight/relay-flakes",
+   "id": 707,
+   "merged_at": "2026-11-30T09:46:22Z",
+   "title": "test(relay): fix two load-dependent flakes (#693, #690)",
+   "updated_at": "2026-11-30T09:46:24Z"
+  },
+  {
+   "additions": 66,
+   "author": "Dionmm",
+   "author_type": "User",
+   "changed_files": 2,
+   "closed_at": "2026-11-30T09:37:34Z",
+   "created_at": "2026-11-29T20:56:40Z",
+   "deletions": 2,
+   "files": [
+    "apps/backups/services.py",
+    "apps/backups/tests/test_backups.py"
+   ],
+   "head_ref": "overnight/codeql-p1",
+   "id": 706,
+   "merged_at": "2026-11-30T09:37:34Z",
+   "title": "fix(backups): delete_backup validates its own filename; triage CodeQL p1 alerts",
+   "updated_at": "2026-11-30T09:37:37Z"
+  },
   {
    "additions": 47,
    "author": "Dionmm",
@@ -480,7 +518,7 @@
    "id": 665,
    "merged_at": null,
    "title": "fix(logging): redact Xtream credentials from Django's request log records",
-   "updated_at": "2026-11-13T00:11:17Z"
+   "updated_at": "2026-11-30T09:09:03Z"
   },
   {
    "additions": 1527,
@@ -1284,13 +1322,13 @@
    "updated_at": "2026-11-11T17:08:38Z"
   },
   {
-   "additions": 306,
+   "additions": 334,
    "author": "Dionmm",
    "author_type": "User",
    "changed_files": 25,
-   "closed_at": null,
+   "closed_at": "2026-11-30T10:08:31Z",
    "created_at": "2026-10-31T23:10:52Z",
-   "deletions": 37,
+   "deletions": 44,
    "files": [
     "relay/httpapi/advance_test.go",
     "relay/httpapi/authorize_test.go",
@@ -1320,16 +1358,16 @@
    ],
    "head_ref": "chore/test-speed-relay-httpapi",
    "id": 618,
-   "merged_at": null,
+   "merged_at": "2026-11-30T10:08:31Z",
    "title": "test(relay/httpapi): run tests in parallel, 206 s to ~30 s",
-   "updated_at": "2026-10-31T23:19:59Z"
+   "updated_at": "2026-11-30T10:08:33Z"
   },
   {
    "additions": 232,
    "author": "Dionmm",
    "author_type": "User",
    "changed_files": 14,
-   "closed_at": null,
+   "closed_at": "2026-11-30T10:14:32Z",
    "created_at": "2026-10-31T22:53:35Z",
    "deletions": 36,
    "files": [
@@ -1350,18 +1388,18 @@
    ],
    "head_ref": "chore/test-speed-relay-hls",
    "id": 617,
-   "merged_at": null,
+   "merged_at": "2026-11-30T10:14:32Z",
    "title": "test(relay/hls): run tests in parallel (117s -> ~17s)",
-   "updated_at": "2026-10-31T22:53:35Z"
+   "updated_at": "2026-11-30T10:14:34Z"
   },
   {
-   "additions": 159,
+   "additions": 200,
    "author": "Dionmm",
    "author_type": "User",
    "changed_files": 20,
-   "closed_at": null,
+   "closed_at": "2026-11-30T10:20:42Z",
    "created_at": "2026-10-31T22:53:31Z",
-   "deletions": 15,
+   "deletions": 11,
    "files": [
     "relay/channel/boundary_test.go",
     "relay/channel/concurrent_test.go",
@@ -1386,9 +1424,9 @@
    ],
    "head_ref": "chore/test-speed-relay-channel",
    "id": 616,
-   "merged_at": null,
+   "merged_at": "2026-11-30T10:20:42Z",
    "title": "test(relay): parallelise channel and ffmpeg tests (104s -> 23s)",
-   "updated_at": "2026-10-31T22:53:31Z"
+   "updated_at": "2026-11-30T10:20:44Z"
   },
   {
    "additions": 1694,
