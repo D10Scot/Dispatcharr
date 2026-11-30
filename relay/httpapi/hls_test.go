@@ -1417,7 +1417,9 @@ func TestAGetOnASettlingDepartureIsBusyThenResumes(t *testing.T) {
 	gate := make(chan struct{})
 	release := sync.OnceFunc(func() { close(gate) })
 	t.Cleanup(release)
-	f.hooks.beforeLeaveClientRelease = func() { <-gate }
+	entered := make(chan struct{})
+	signalEntered := sync.OnceFunc(func() { close(entered) })
+	f.hooks.beforeLeaveClientRelease = func() { signalEntered(); <-gate }
 	a := r.session(t, "c-settle", "client-a")
 	f.hooks.beforeLeaveClientRelease = nil
 	b := r.session(t, "c-settle", "client-b") // holds the pipeline, so A can resume onto it
@@ -1427,6 +1429,15 @@ func TestAGetOnASettlingDepartureIsBusyThenResumes(t *testing.T) {
 		t.Fatalf("B's GET answered %d", status)
 	}
 	r.tick(t) // A's departure starts on its own goroutine and stops at the gate
+	// The sweeper consuming the tick does not mean its departure has begun:
+	// under parallel load A's GET could beat it and run the departure itself,
+	// inside the handler, on the gate (a 40-minute hang at -count=20). Wait
+	// until the sweeper's departure is parked at the gate.
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sweeper's departure for A never reached the client release")
+	}
 
 	var busy http.Header
 	waitFor(t, "A's GET to be answered Busy", 10*time.Second, func() bool {
