@@ -436,7 +436,15 @@ func TestAStalledFMP4ClientOnAHealthyChannelStaysConnectedLikeATSClient(t *testi
 // channel inside the six-second window: an fMP4 end well inside it is the cap's.
 func TestAnFMP4ClientOnAnUnhealthyStallIsDroppedAtTheKeepaliveCap(t *testing.T) {
 	const maxKeepalive = 2 * time.Second
-	r := fanRig(t, relaytest.Config{Rate: 8, DeadAirAfterBytes: 200_000}, map[string]any{
+	// The upstream runs healthy until the test closes stall, so the moment
+	// the channel can first go unhealthy is the test's to choose and to
+	// timestamp. It used to stall after a byte count (DeadAirAfterBytes:
+	// 200_000, about 0.1 s of data at this rate, plus the 0.3 s connection
+	// timeout), and a host slow enough to take longer than that between the
+	// tune and the first health look found the channel already unhealthy,
+	// with no clock taken before the flip (#690).
+	stall := make(chan struct{})
+	r := fanRig(t, relaytest.Config{Rate: 8, DeadAirOn: stall}, map[string]any{
 		"CONNECTION_TIMEOUT": 0.3, "HEALTH_CHECK_INTERVAL": 0.05, "KEEPALIVE_INTERVAL": 0.05,
 		"STREAM_TIMEOUT": 0.25, "FAILOVER_GRACE_PERIOD": 0.25,
 		"MAX_KEEPALIVE_DURATION": maxKeepalive.Seconds(),
@@ -464,8 +472,19 @@ func TestAnFMP4ClientOnAnUnhealthyStallIsDroppedAtTheKeepaliveCap(t *testing.T) 
 	fmp4Done, tsDone := ended(fmp4.Body), ended(ts.Body)
 
 	// lastHealthy is read BEFORE the Healthy() call that saw true, so the
-	// flip -- which that call had not seen yet -- came after it.
+	// flip -- which that call had not seen yet -- came after it. The first
+	// look is taken before the stall is released, which is what guarantees
+	// there is one; the loop then keeps the clock as tight as the poll.
 	var lastHealthy time.Time
+	for deadline := time.Now().Add(15 * time.Second); lastHealthy.IsZero(); time.Sleep(10 * time.Millisecond) {
+		before := time.Now()
+		if ch.Healthy() {
+			lastHealthy = before
+		} else if before.After(deadline) {
+			t.Fatal("the channel was never healthy before the stall was released")
+		}
+	}
+	close(stall)
 	for deadline := time.Now().Add(15 * time.Second); ; {
 		before := time.Now()
 		if !ch.Healthy() {
@@ -480,9 +499,6 @@ func TestAnFMP4ClientOnAnUnhealthyStallIsDroppedAtTheKeepaliveCap(t *testing.T) 
 			t.Fatal("the fMP4 client was dropped while the channel was still HEALTHY: it was timed out on elapsed time alone (#222)")
 		case <-time.After(10 * time.Millisecond):
 		}
-	}
-	if lastHealthy.IsZero() {
-		t.Fatal("the channel was already unhealthy at the first look, so there is no clock taken before the flip")
 	}
 
 	select {

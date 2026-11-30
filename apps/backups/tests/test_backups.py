@@ -242,6 +242,53 @@ class BackupServicesTestCase(TestCase):
             services.delete_backup("nonexistent-backup.zip")
 
     @patch('apps.backups.services.get_backup_dir')
+    def test_delete_backup_rejects_path_outside_backup_dir(self, mock_get_backup_dir):
+        """The service refuses a traversal name itself, whatever the caller checked"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        backup_dir.mkdir()
+        mock_get_backup_dir.return_value = backup_dir
+        (backup_dir / "sub").mkdir()
+        victim = Path(self.temp_backup_dir) / "victim.zip"
+
+        for name in ("../victim.zip", str(victim), "sub/../../victim.zip", "..", ".", ""):
+            with self.subTest(name=name):
+                # Fresh victim per subtest: a failing guard in one must not
+                # change what the next one observes.
+                victim.write_text("not a backup")
+                with self.assertRaises(ValueError):
+                    services.delete_backup(name)
+                self.assertTrue(victim.exists())
+
+    @patch('apps.backups.services.get_backup_dir')
+    def test_delete_backup_rejects_name_with_directory_component(self, mock_get_backup_dir):
+        """A name with a directory component is rejected even when it stays inside the backup dir"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        (backup_dir / "sub").mkdir(parents=True)
+        mock_get_backup_dir.return_value = backup_dir
+        inner = backup_dir / "sub" / "inner.zip"
+        inner.write_text("not a backup")
+
+        with self.assertRaises(ValueError):
+            services.delete_backup("sub/inner.zip")
+        self.assertTrue(inner.exists())
+
+    @patch('apps.backups.services.get_backup_dir')
+    def test_delete_backup_symlink_removes_link_not_target(self, mock_get_backup_dir):
+        """Deleting a symlink in the backup dir removes the link, never its target"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        backup_dir.mkdir()
+        mock_get_backup_dir.return_value = backup_dir
+        victim = Path(self.temp_backup_dir) / "victim.zip"
+        victim.write_text("not a backup")
+        link = backup_dir / "link.zip"
+        link.symlink_to(victim)
+
+        services.delete_backup("link.zip")
+
+        self.assertFalse(link.is_symlink())
+        self.assertTrue(victim.exists())
+
+    @patch('apps.backups.services.get_backup_dir')
     @patch('apps.backups.services._is_postgresql')
     @patch('apps.backups.services._restore_postgresql')
     def test_restore_backup_postgresql(self, mock_restore_pg, mock_is_pg, mock_get_backup_dir):
