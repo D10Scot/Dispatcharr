@@ -803,3 +803,46 @@ func TestASecondStableStallIsActedOnAfterAHealthReconnect(t *testing.T) {
 	}
 	m.Stop("stall-twice")
 }
+
+// stubbornSource ignores its context and returns only when released: the
+// shape stop()'s bound exists for. Its Run is what keeps c.done open.
+type stubbornSource struct{ started, release chan struct{} }
+
+func (s stubbornSource) Run(_ context.Context, _ io.Writer) error {
+	close(s.started)
+	<-s.release
+	return nil
+}
+
+// stop() waits at most `wait` for a source that ignores cancellation, then
+// gives up (logging a warning) rather than hanging the caller. A parallel test
+// no longer reaches this branch incidentally (see stallingSource.signal).
+func TestStopGivesUpOnASourceThatIgnoresCancellation(t *testing.T) {
+	t.Parallel()
+	started, release := make(chan struct{}), make(chan struct{})
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 64})
+	ch, rel, err := m.Attach("stubborn", testClient("a"), func() (Started, error) {
+		return Started{Source: stubbornSource{started: started, release: release}, Tuning: testTuning()}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started // cancelling before Run starts ends the channel without ever calling it
+	t.Cleanup(func() { close(release); rel(); m.StopAll() })
+
+	const wait = 100 * time.Millisecond
+	begin := time.Now()
+	ch.stop(wait)
+	elapsed := time.Since(begin)
+	if elapsed < wait {
+		t.Fatalf("stop returned after %v, before its %v bound, with the source still running", elapsed, wait)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("stop took %v; the bound is %v", elapsed, wait)
+	}
+	select {
+	case <-ch.Done():
+		t.Fatal("the channel finished although its source ignores cancellation; the case is not the one it names")
+	default:
+	}
+}

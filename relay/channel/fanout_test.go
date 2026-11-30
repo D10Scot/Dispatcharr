@@ -246,7 +246,8 @@ func TestADelayedStopNeverEvictsAReplacementChannel(t *testing.T) {
 // the gate or the release path shows up here as a source goroutine nothing can
 // stop, which -race never reports.
 func TestConcurrentAttachAndReleaseLeaksNoGoroutine(t *testing.T) {
-	t.Parallel()
+	// Stays serial: it compares runtime.NumGoroutine(), a process-wide count,
+	// so a parallel sibling's goroutines would mask a leak (or fake one).
 	const clients = 8
 	const rounds = 50
 
