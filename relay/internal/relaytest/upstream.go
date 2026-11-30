@@ -57,6 +57,14 @@ type Config struct {
 	// 1547-1551). Zero means no dead air. harness/standin.py's
 	// --dead-air-after-bytes, on the upstream rather than the child.
 	DeadAirAfterBytes int
+
+	// DeadAirOn, once closed, takes the response silent exactly as
+	// DeadAirAfterBytes does, but at a moment the test chooses rather than a
+	// byte count the host's speed decides: a test that must take a clock
+	// BEFORE the stall begins closes it, so the stall cannot have begun
+	// before the clock was read. Until then the response is paced as
+	// configured. A nil channel never fires.
+	DeadAirOn <-chan struct{}
 }
 
 // Upstream is a looping TS provider on 127.0.0.1.
@@ -164,6 +172,12 @@ func (u *Upstream) serve(w http.ResponseWriter, r *http.Request, cfg Config, pay
 		}
 		if r.Context().Err() != nil {
 			return
+		}
+		select {
+		case <-cfg.DeadAirOn:
+			<-r.Context().Done()
+			return
+		default:
 		}
 		if cfg.DeadAirAfterBytes > 0 && sent >= cfg.DeadAirAfterBytes {
 			// Connected, silent, and still here: the relay's watchdog is
