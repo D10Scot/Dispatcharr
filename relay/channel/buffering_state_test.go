@@ -204,3 +204,85 @@ func (c *Channel) sourceGenForTest() uint64 {
 	defer c.mu.RUnlock()
 	return c.sourceGen
 }
+
+// lingeringSource flows like flowingSource, but once cancelled it does not
+// return until the test closes release: the superseded attempt is still
+// winding down, as a real transcode child is for up to ffmpeg.KillWait, so
+// the next attempt -- and runAttempt's own clear -- cannot have started.
+type lingeringSource struct {
+	release chan struct{}
+}
+
+func (s lingeringSource) Run(ctx context.Context, sink io.Writer) error {
+	err := flowingSource{}.Run(ctx, sink)
+	<-s.release
+	return err
+}
+
+// lingeringChannel is staleReaderChannel's shape on a lingeringSource
+// primary: a running channel, a resolver holding `answers`, and a stderr
+// reader attached as the running attempt's would be.
+func lingeringChannel(t *testing.T, id string, answers []Resolved) (*Channel, *stderrReader, *time.Time) {
+	t.Helper()
+	primary := lingeringSource{release: make(chan struct{})}
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
+	t.Cleanup(m.StopAll)
+	ch, release := attachWith(t, m, id, primary, transcodeTuning(1.0, time.Second), &fakeResolver{answers: answers})
+	t.Cleanup(release)
+	// Cleanups run last-in first-out: the superseded attempt is let go
+	// before the client's release and StopAll wait on the channel.
+	t.Cleanup(func() { close(primary.release) })
+	waitFor(t, "the channel to go active", 10*time.Second, func() bool { return ch.State() == StateActive })
+
+	now := time.Unix(1_700_000_000, 0)
+	src := &TranscodeSource{Command: "ffmpeg", URL: "http://provider.invalid/primary.ts"}
+	src.attach(ch)
+	reader := &stderrReader{source: src, cancel: func() {}, tool: ffmpeg.ToolFFmpeg, toolKnown: true,
+		detector: ffmpeg.Detector{Threshold: 1.0, Timeout: time.Second, Now: func() time.Time { return now }}}
+	reader.line(staleRecord("0.5x"))
+	if got := ch.State(); got != StateBuffering {
+		t.Fatalf("state = %s after a sub-threshold record, want buffering", got)
+	}
+	return ch, reader, &now
+}
+
+// THE SWITCH ITSELF LEAVES BUFFERING, NOT ONLY THE NEXT ATTEMPT. runAttempt
+// clears a stale buffering state as each attempt starts, but the attempt the
+// switch superseded may take a while to return (a transcode child gets up to
+// ffmpeg.KillWait), and the switch's own clear is what covers that window.
+// The superseded attempt is held open here, so the next attempt's clear
+// cannot stand in for the one under test.
+func TestABufferingFailoverLeavesBufferingBeforeTheSupersededAttemptReturns(t *testing.T) {
+	t.Parallel()
+	ch, reader, now := lingeringChannel(t, "linger-failover", []Resolved{{
+		Source: flowingSource{},
+		Info:   SourceInfo{URL: "http://provider.invalid/alternate.ts", StreamID: 2, M3UProfileID: 1},
+	}})
+	*now = now.Add(2 * time.Second)
+	reader.line(staleRecord("0.6x"))
+	if got := ch.Source().StreamID; got != 2 {
+		t.Fatalf("the channel is on stream %d, want the buffering failover's stream 2", got)
+	}
+	if got := ch.State(); got == StateBuffering {
+		t.Fatal("state = buffering after the buffering failover, with the superseded attempt still winding down: the switch did not clear it, and the next attempt's clear has not run")
+	} else if got != StateActive {
+		t.Fatalf("state = %s, want active", got)
+	}
+}
+
+// The operator's half of the same window.
+func TestAnOperatorAdvanceLeavesBufferingBeforeTheSupersededAttemptReturns(t *testing.T) {
+	t.Parallel()
+	ch, _, _ := lingeringChannel(t, "linger-advance", nil)
+	if !ch.Advance(Resolved{
+		Source: flowingSource{},
+		Info:   SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1},
+	}, false) {
+		t.Fatal("the operator's switch was refused")
+	}
+	if got := ch.State(); got == StateBuffering {
+		t.Fatal("state = buffering after the operator's switch, with the superseded attempt still winding down: the switch did not clear it, and the next attempt's clear has not run")
+	} else if got != StateActive {
+		t.Fatalf("state = %s, want active", got)
+	}
+}
