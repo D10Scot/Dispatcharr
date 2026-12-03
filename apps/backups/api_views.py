@@ -196,7 +196,7 @@ def download_backup(request, filename):
         backup_file = _resolve_backup_or_404(filename).resolve()
 
         # Security: ensure the resolved path is still within backup_dir
-        if not str(backup_file).startswith(str(backup_dir.resolve())):
+        if not backup_file.is_relative_to(backup_dir.resolve()):
             raise Http404("Invalid filename")
 
         if not backup_file.exists() or not backup_file.is_file():

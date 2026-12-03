@@ -459,6 +459,29 @@ class BackupAPITestCase(TestCase):
         )
 
         self.assertEqual(response.status_code, 404)
+        # The detail names the guard that fired: without the service check the
+        # directory falls through to the "not found" branch instead.
+        self.assertEqual(response.data['detail'], 'Invalid filename')
+
+    @patch('apps.backups.services.get_backup_dir')
+    def test_download_backup_rejects_symlink_into_sibling_prefix_directory(self, mock_get_backup_dir):
+        """A symlink to a sibling directory sharing the backup dir's name as a prefix is not served"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        backup_dir.mkdir()
+        evil_dir = Path(self.temp_backup_dir) / "backups-evil"
+        evil_dir.mkdir()
+        secret = evil_dir / "secret.zip"
+        secret.write_text("secret")
+        (backup_dir / "link.zip").symlink_to(secret)
+        mock_get_backup_dir.return_value = backup_dir
+
+        response = self.client.get(
+            '/api/backups/link.zip/download/',
+            HTTP_AUTHORIZATION=self.get_auth_header(self.admin_user),
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.data['detail'], 'Invalid filename')
 
     @patch('apps.backups.api_views.restore_backup_task')
     @patch('apps.backups.services.get_backup_dir')
@@ -467,6 +490,7 @@ class BackupAPITestCase(TestCase):
         backup_dir = Path(self.temp_backup_dir) / "backups"
         backup_dir.mkdir()
         mock_get_backup_dir.return_value = backup_dir
+        mock_task.delay.return_value.id = "task-id"
 
         response = self.client.post(
             '/api/backups/./restore/',
