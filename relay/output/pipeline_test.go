@@ -10,7 +10,7 @@ import (
 )
 
 // TestStandIn is this package's trampoline: the test binary re-executed
-// as the stand-in becomes the stand-in remux rather than running tests. One per
+// by relaytest.StandInCommand becomes the stand-in remux rather than running tests. One per
 // package that spawns it (relaytest/standin.go's own doc comment).
 func TestStandIn(_ *testing.T) { relaytest.Trampoline() }
 

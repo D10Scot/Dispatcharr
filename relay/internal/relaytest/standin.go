@@ -118,6 +118,10 @@ import (
 // argv. Nothing else launches a test binary with it in that position (go test
 // itself leads with -test.paniconexit0), so its presence says "the builder
 // launched me"; the "--" after it is the stand-in's own marker.
+//
+// Caveat: a `go test -c` binary run directly with the pattern as its FIRST
+// argument (`./x.test '-test.run=^TestStandIn$' -test.v`) trips the exit-98
+// guard in Trampoline; put the pattern after another flag instead.
 const standInRunPattern = "-test.run=^TestStandIn$"
 
 // StandInCommand is the (command, argv) a fake control plane answers with to
