@@ -965,6 +965,32 @@ func TestAStaleProgressRecordFromASupersededChildCannotFailTheOperatorsChoiceOve
 	}
 }
 
+// AN OPERATOR ADVANCE MUST TAKE THE CHANNEL OUT OF BUFFERING. The buffering
+// failover clears the state after its switch; Advance did not, so the channel
+// stayed `buffering` on the operator's new stream, and since a source at speed
+// reports Steady, never Ended, nothing ever cleared it.
+func TestAnOperatorAdvanceWhileBufferingClearsTheBufferingState(t *testing.T) {
+	t.Parallel()
+	ch, reader, _, events, _ := staleReaderChannel(t, "advance-buffering", nil)
+
+	reader.line(staleRecord("0.5x"))
+	if ch.State() != StateBuffering {
+		t.Fatalf("state = %s after a sub-threshold record, want buffering", ch.State())
+	}
+	if !ch.Advance(Resolved{
+		Source: flowingSource{},
+		Info:   SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1},
+	}, false) {
+		t.Fatal("the operator's switch was refused")
+	}
+	if got := ch.State(); got != StateActive {
+		t.Fatalf("state = %s after the operator's switch, want active: the channel stayed buffering on the new stream", got)
+	}
+	if n := len(events.of("channel_buffering")); n != 1 {
+		t.Fatalf("channel_buffering raised %d times, want 1: the switch raised no event of its own", n)
+	}
+}
+
 // heldTranscode is a TranscodeSource whose Run spawns nothing: it hands the
 // test the attempt's context and holds until that context is done, so the
 // test can drive the source's stderr reader itself and see whether the
