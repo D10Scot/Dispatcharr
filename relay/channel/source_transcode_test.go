@@ -987,7 +987,7 @@ func TestAnOperatorAdvanceWhileBufferingClearsTheBufferingState(t *testing.T) {
 		t.Fatalf("state = %s after the operator's switch, want active: the channel stayed buffering on the new stream", got)
 	}
 	if n := len(events.of("channel_buffering")); n != 1 {
-		t.Fatalf("channel_buffering raised %d times, want 1: the switch raised no event of its own", n)
+		t.Fatalf("channel_buffering raised %d times, want 1: the operator's switch raised channel_buffering again", n)
 	}
 }
 
