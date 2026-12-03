@@ -369,11 +369,17 @@ func (r *stderrReader) progress(line string) {
 	switch verdict := r.detector.Observe(*p.Speed); verdict {
 	case ffmpeg.Started:
 		// :1213-1226: the flag, the clock, a warning, the channel_buffering
-		// event and the state.
+		// event and the state. The state is written first here, behind the
+		// generation gate and in the same critical section: a switch can land
+		// between reportProgress's gate above and this write, and a record
+		// from the child it superseded must then neither set buffering on the
+		// new source nor raise channel_buffering against it.
+		if s.channel != nil && !s.channel.reportBufferingStarted(s.gen) {
+			return
+		}
 		s.log().Warn("buffering started", "channel", s.channelID(), "speed", *p.Speed, "threshold", r.detector.Threshold)
 		if s.channel != nil {
 			s.channel.emit("channel_buffering", map[string]any{"speed": *p.Speed})
-			s.channel.reportBuffering(true)
 		}
 	case ffmpeg.Continuing:
 		// :1232-1234 re-writes the BUFFERING state on every sample; the

@@ -714,6 +714,21 @@ func (c *Channel) runAttempt(ctx context.Context, source Source) error {
 	// much as a failover, and so a source boundary (Phase 4 spec, D10).
 	c.markBoundary()
 
+	// A new attempt leaves buffering. The buffering detector is per attempt
+	// (TranscodeSource.Run builds a fresh one), and the attempt whose detector
+	// put the channel in buffering has returned: TranscodeSource.Run joins its
+	// stderr reader before it returns, so no record of that child can arrive
+	// after this point. A buffering state here describes no live detector,
+	// and the next one reports Steady, never Ended, for a source at speed, so
+	// nothing else would take it back: a same-URL retry, a health reconnect,
+	// and the run loop's health_monitor and max_retries_exceeded failovers
+	// all left it stuck.
+	// sourceGen does not cover this, because a same-URL retry does not move
+	// it. A slow source re-enters buffering on its new detector's first
+	// sub-threshold record. Through the guarded recovery edge, outside mu
+	// (reportBuffering takes mu itself); it raises no event.
+	c.reportBuffering(false)
+
 	c.mu.Lock()
 	now := c.now()
 	c.connected = true
