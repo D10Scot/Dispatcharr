@@ -58,8 +58,7 @@ def restore_backup_task(self, filename: str):
     """Celery task to restore a backup asynchronously."""
     try:
         logger.info(f"[RESTORE] Starting restore task {self.request.id} for {filename}")
-        backup_dir = services.get_backup_dir()
-        backup_file = backup_dir / filename
+        backup_file = services.resolve_backup_path(filename)
         logger.info(f"[RESTORE] Backup file path: {backup_file}")
         services.restore_backup(backup_file)
         logger.info(f"[RESTORE] Running migrations after restore...")

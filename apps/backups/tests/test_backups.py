@@ -11,6 +11,7 @@ from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.backups import services
+from apps.backups.tasks import restore_backup_task
 
 User = get_user_model()
 
@@ -429,6 +430,51 @@ class BackupAPITestCase(TestCase):
         import shutil
         if Path(self.temp_backup_dir).exists():
             shutil.rmtree(self.temp_backup_dir)
+
+    @patch('apps.backups.services.get_backup_dir')
+    def test_download_token_rejects_dot_filename(self, mock_get_backup_dir):
+        """'.' passes the view's substring check; the service refuses it, so no token is issued for the directory itself"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        backup_dir.mkdir()
+        mock_get_backup_dir.return_value = backup_dir
+
+        response = self.client.get(
+            '/api/backups/./download-token/',
+            HTTP_AUTHORIZATION=self.get_auth_header(self.admin_user),
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn('token', getattr(response, 'data', {}) or {})
+
+    @patch('apps.backups.services.get_backup_dir')
+    def test_download_backup_rejects_dot_filename(self, mock_get_backup_dir):
+        """'.' passes the view's substring check; the service refuses it, so the directory itself is never served"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        backup_dir.mkdir()
+        mock_get_backup_dir.return_value = backup_dir
+
+        response = self.client.get(
+            '/api/backups/./download/',
+            HTTP_AUTHORIZATION=self.get_auth_header(self.admin_user),
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    @patch('apps.backups.api_views.restore_backup_task')
+    @patch('apps.backups.services.get_backup_dir')
+    def test_restore_backup_rejects_dot_filename(self, mock_get_backup_dir, mock_task):
+        """'.' passes the view's substring check; the service refuses it, so no restore is queued"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        backup_dir.mkdir()
+        mock_get_backup_dir.return_value = backup_dir
+
+        response = self.client.post(
+            '/api/backups/./restore/',
+            HTTP_AUTHORIZATION=self.get_auth_header(self.admin_user),
+        )
+
+        self.assertEqual(response.status_code, 404)
+        mock_task.delay.assert_not_called()
 
     def test_list_backups_requires_admin(self):
         """Test that listing backups requires admin privileges"""
@@ -1288,6 +1334,35 @@ class BackupTasksTestCase(TestCase):
         import shutil
         if Path(self.temp_backup_dir).exists():
             shutil.rmtree(self.temp_backup_dir)
+
+    @patch('apps.backups.tasks.call_command')
+    @patch('apps.backups.tasks.services.restore_backup')
+    @patch('apps.backups.services.get_backup_dir')
+    def test_restore_backup_task_rejects_path_outside_backup_dir(
+        self, mock_get_backup_dir, mock_restore, mock_call_command
+    ):
+        """The restore task refuses a traversal name itself, whatever the view checked"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        (backup_dir / "sub").mkdir(parents=True)
+        mock_get_backup_dir.return_value = backup_dir
+        victim = Path(self.temp_backup_dir) / "victim.zip"
+        inner = backup_dir / "sub" / "inner.zip"
+        inner.write_text("not a backup")
+
+        names = (
+            "../victim.zip", str(victim), "sub/../../victim.zip",
+            "sub/inner.zip", "..", ".", "",
+        )
+        for name in names:
+            with self.subTest(name=name):
+                victim.write_text("not a backup")
+                result = restore_backup_task.apply(args=(name,)).get()
+                self.assertEqual(result["status"], "failed")
+                self.assertIn("Invalid backup filename", result["error"])
+                mock_restore.assert_not_called()
+                mock_call_command.assert_not_called()
+                self.assertEqual(victim.read_text(), "not a backup")
+                self.assertTrue(inner.exists())
 
     @patch('apps.backups.tasks.services.list_backups')
     @patch('apps.backups.tasks.services.delete_backup')

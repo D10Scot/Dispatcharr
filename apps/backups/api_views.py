@@ -125,6 +125,18 @@ def backup_status(request, task_id):
         )
 
 
+def _resolve_backup_or_404(filename):
+    """Resolve a client-supplied backup name through the service's own check.
+
+    A name the service refuses answers 404 "Invalid filename", the same
+    response the views' substring check gives.
+    """
+    try:
+        return services.resolve_backup_path(filename)
+    except ValueError:
+        raise Http404("Invalid filename")
+
+
 @api_view(["GET"])
 @permission_classes([IsAdmin])
 def get_download_token(request, filename):
@@ -134,8 +146,7 @@ def get_download_token(request, filename):
         if ".." in filename or "/" in filename or "\\" in filename:
             raise Http404("Invalid filename")
 
-        backup_dir = services.get_backup_dir()
-        backup_file = backup_dir / filename
+        backup_file = _resolve_backup_or_404(filename)
 
         if not backup_file.exists():
             raise Http404("Backup file not found")
@@ -182,7 +193,7 @@ def download_backup(request, filename):
             raise Http404("Invalid filename")
 
         backup_dir = services.get_backup_dir()
-        backup_file = (backup_dir / filename).resolve()
+        backup_file = _resolve_backup_or_404(filename).resolve()
 
         # Security: ensure the resolved path is still within backup_dir
         if not str(backup_file).startswith(str(backup_dir.resolve())):
@@ -317,8 +328,7 @@ def restore_backup(request, filename):
         if ".." in filename or "/" in filename or "\\" in filename:
             raise Http404("Invalid filename")
 
-        backup_dir = services.get_backup_dir()
-        backup_file = backup_dir / filename
+        backup_file = _resolve_backup_or_404(filename)
 
         if not backup_file.exists():
             raise Http404("Backup file not found")
