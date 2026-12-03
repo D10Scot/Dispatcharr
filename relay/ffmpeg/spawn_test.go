@@ -17,14 +17,7 @@ import (
 
 // TestStandIn is the trampoline: the test binary re-executed as the stand-in
 // (see relaytest/standin.go). It returns at once in an ordinary run.
-func TestStandIn(_ *testing.T) {
-	// Recognised by the "--" the stand-in's argv carries, so no test needs
-	// t.Setenv, which would forbid t.Parallel.
-	if relaytest.StandInArgs() == nil {
-		return
-	}
-	os.Exit(relaytest.RunStandIn(relaytest.StandInArgs()))
-}
+func TestStandIn(_ *testing.T) { relaytest.Trampoline() }
 
 // standIn starts the stand-in with args through the package's own Start, so
 // every test here exercises the real spawn path.

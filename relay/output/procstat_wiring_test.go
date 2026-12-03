@@ -50,7 +50,6 @@ func TestAProfileTranscodeIsTrackedAsOutputWithItsProfile(t *testing.T) {
 // The fMP4 remux is tracked as kind=fmp4, carrying the profile id of the
 // chain it reads (zero for the channel's own ring).
 func TestAnFMP4RemuxIsTrackedAsFMP4WithItsProfile(t *testing.T) {
-	t.Setenv(relaytest.StandInEnv, "1")
 	command, argv := relaytest.StandInCommand("--fmp4-fragments", "100000", "--fmp4-interval", "0.05")
 	p, err := Start(t.Context(), Config{
 		ChannelID: "wiring-fmp4",
@@ -72,7 +71,6 @@ func TestAnFMP4RemuxIsTrackedAsFMP4WithItsProfile(t *testing.T) {
 // before the retry spawns, so once the retry has written its init segment
 // any group under these labels is the retry's.
 func TestTheNoBSFRetryIsTrackedAsFMP4(t *testing.T) {
-	t.Setenv(relaytest.StandInEnv, "1")
 	command, failing := relaytest.StandInCommand("--fmp4-bsf-error", "--fmp4-exit")
 	_, working := relaytest.StandInCommand("--fmp4-fragments", "100000", "--fmp4-interval", "0.05")
 	p, err := Start(t.Context(), Config{

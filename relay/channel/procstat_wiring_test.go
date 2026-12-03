@@ -89,7 +89,6 @@ func TestAProfiledFMP4RemuxIsTrackedUnderTheProfileItsKeyCarries(t *testing.T) {
 	}
 	t.Cleanup(release)
 
-	t.Setenv(relaytest.StandInEnv, "1")
 	command, argv := relaytest.StandInCommand("--fmp4-fragments", "100000", "--fmp4-interval", "0.05")
 	_, stop, err := ch.AttachOutput("fmp4:p12", OutputSpec{Remux: output.Remux{Command: command, Argv: argv, ArgvNoBSF: argv}})
 	if err != nil {

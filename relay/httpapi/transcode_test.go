@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,13 +21,7 @@ import (
 )
 
 // TestStandIn is this package's trampoline (relaytest/standin.go).
-func TestStandIn(_ *testing.T) {
-	// The re-executed binary is the one carrying "-- <stand-in flags>".
-	if relaytest.StandInArgs() == nil {
-		return
-	}
-	os.Exit(relaytest.RunStandIn(relaytest.StandInArgs()))
-}
+func TestStandIn(_ *testing.T) { relaytest.Trampoline() }
 
 // transcodeRig is fanRig with a TRANSCODE stream profile whose command is
 // the stand-in, fetching the rig's own upstream: the fake Django answers
