@@ -721,8 +721,8 @@ func (c *Channel) runAttempt(ctx context.Context, source Source) error {
 	// after this point. A buffering state here describes no live detector,
 	// and the next one reports Steady, never Ended, for a source at speed, so
 	// nothing else would take it back: a same-URL retry, a health reconnect,
-	// the run loop's health_monitor and max_retries_exceeded failovers, and an
-	// operator's switch parked with no attempt running all left it stuck.
+	// and the run loop's health_monitor and max_retries_exceeded failovers
+	// all left it stuck.
 	// sourceGen does not cover this, because a same-URL retry does not move
 	// it. A slow source re-enters buffering on its new detector's first
 	// sub-threshold record. Through the guarded recovery edge, outside mu
