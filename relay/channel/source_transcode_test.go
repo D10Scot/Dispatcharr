@@ -19,14 +19,7 @@ import (
 )
 
 // TestStandIn is this package's trampoline (relaytest/standin.go).
-func TestStandIn(_ *testing.T) {
-	// Recognised by the "--" the stand-in's argv carries, not by an
-	// environment variable: t.Setenv would forbid t.Parallel everywhere.
-	if relaytest.StandInArgs() == nil {
-		return
-	}
-	os.Exit(relaytest.RunStandIn(relaytest.StandInArgs()))
-}
+func TestStandIn(_ *testing.T) { relaytest.Trampoline() }
 
 // standInSource is a TranscodeSource that spawns the stand-in with args. The
 // URL is a placeholder the UDP filter reads and nothing else does.

@@ -19,24 +19,16 @@ import (
 )
 
 // TestStandIn is the trampoline relaytest's stand-in runs through: this
-// test binary, re-executed with RELAY_STANDIN=1, is the "ffmpeg" and the
+// test binary, re-executed as the stand-in, is the "ffmpeg" and the
 // "ffprobe" the pipeline tests spawn (relaytest/standin.go). Every spawn is
 // real; the stand-in is used where the subject is the relay's reaction to a
 // process -- its bytes, its exit and its moment -- and real ffmpeg where the
 // subject is what an encoder makes (real_test.go).
-func TestStandIn(_ *testing.T) {
-	if os.Getenv(relaytest.StandInEnv) != "1" {
-		return
-	}
-	os.Exit(relaytest.RunStandIn(relaytest.StandInArgs()))
-}
+func TestStandIn(_ *testing.T) { relaytest.Trampoline() }
 
-// standInCommand is relaytest.StandInCommand with RELAY_STANDIN=1 set for the
-// child alone through env(1), so the tests need no process-wide t.Setenv and
-// can run in parallel.
+// standInCommand is relaytest.StandInCommand.
 func standInCommand(args ...string) (string, []string) {
-	command, argv := relaytest.StandInCommand(args...)
-	return "/usr/bin/env", append([]string{relaytest.StandInEnv + "=1", command}, argv...)
+	return relaytest.StandInCommand(args...)
 }
 
 // logBuffer is a logger a test can read back.
