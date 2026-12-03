@@ -97,10 +97,16 @@ func (c *Channel) reportInfo(info ffmpeg.Info) {
 	}
 }
 
-// reportProgress applies one progress record's four values.
-func (c *Channel) reportProgress(p ffmpeg.Progress) {
+// reportProgress applies one progress record's four values, from a child
+// attached at source generation gen. It reports false, and applies nothing,
+// when the channel has switched since: the record is a superseded child's,
+// and its caller drops it whole (Channel.sourceGen).
+func (c *Channel) reportProgress(gen uint64, p ffmpeg.Progress) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if gen != c.sourceGen {
+		return false
+	}
 	if p.Speed != nil {
 		c.stats.FFmpegSpeed = rounded(*p.Speed, 3)
 	}
@@ -113,6 +119,7 @@ func (c *Channel) reportProgress(p ffmpeg.Progress) {
 	if p.OutputBitrateKbps != nil {
 		c.stats.FFmpegOutputBitrate = rounded(*p.OutputBitrateKbps, 1)
 	}
+	return true
 }
 
 // reportBuffering moves the channel into and out of the buffering state,

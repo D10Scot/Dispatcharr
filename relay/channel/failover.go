@@ -284,6 +284,7 @@ func (c *Channel) applySwitch(resolved Resolved) {
 	c.mu.Lock()
 	c.ring.ResetPosition()
 	c.source = resolved.Info
+	c.sourceGen++
 	c.currentStreamID = resolved.Info.StreamID
 	c.failures.clear()
 	// The Output Profile set travels on every next-source answer, so a
