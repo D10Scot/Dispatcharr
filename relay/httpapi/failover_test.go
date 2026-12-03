@@ -240,6 +240,7 @@ func TestTheDegradedFallbackSpendsTheClientsRetryBudgetFirst(t *testing.T) {
 	defer func() { _ = response.Body.Close() }()
 	waitForHead(t, r, "c-budget", 1)
 	r.Control.SetDelay(400 * time.Millisecond)
+	t.Cleanup(func() { r.Control.SetDelay(0) })
 
 	waitFor(t, "the cached alternate to be contacted", 15*time.Second, func() bool { return alternate.Requests() >= 1 })
 	calls := r.Control.RequestsTo("/next-source")
