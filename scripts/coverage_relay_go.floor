@@ -161,10 +161,12 @@
 # statements. The cap is 687 + 6 = 693; the census maximum lands 2 under it
 # (rulings R52, R80).
 #
-# THE THRESHOLD (a 2c-9 snapshot; the `missing=`, `statements=` and `percent=`
-# keys below are current, and the figures in this paragraph and the table after
-# it are HISTORY at the 589 floor). D7 requires >=80% on the live path, transferring to Go at
-# >=80%. The ceiling is statements - ceil(0.8 * statements) = 739; `missing`
+# THE THRESHOLD (a 2c-9 snapshot; the current floor is the `missing=` key
+# below; `statements=` and `percent=` are the last census's provenance (4a-3,
+# twelve packages), and the figures in this paragraph and the table after it
+# are HISTORY at the 589 floor). D7 requires >=80% on the live path,
+# transferring to Go at >=80%. The ceiling is statements - ceil(0.8 *
+# statements) = 739; `missing`
 # is 589, so the margin is 150 statements and coverage at the floor is 84.06%.
 # DOWN FROM 253 AT THE 2c-7 SEED (2c-8 added 740 linked statements carrying
 # 249 missing ones, a marginal coverage of 66.4% on its own additions).
