@@ -71,9 +71,10 @@ type TranscodeSource struct {
 	// tests written against it never armed, because the fields the tests
 	// set were not the fields the detector read.
 	channel *Channel
-	// gen is the channel's source generation when attach ran, read by this
-	// attempt's stderr reader to tell its own records from a superseded
-	// child's (Channel.sourceGen). Written before Run starts the reader.
+	// gen is the channel's source generation this attempt runs under, set by
+	// runAttempt through setGeneration and read by this attempt's stderr
+	// reader to tell its own records from a superseded child's
+	// (Channel.sourceGen). Written before Run starts the reader.
 	gen uint64
 
 	mu    sync.Mutex
@@ -83,12 +84,11 @@ type TranscodeSource struct {
 // attach is the seam Channel.run uses to hand a source its channel. It is
 // unexported and the interface it satisfies is package-private, so nothing
 // outside this package can point a source at a channel it does not run on.
-func (s *TranscodeSource) attach(c *Channel) {
-	s.channel = c
-	c.mu.RLock()
-	s.gen = c.sourceGen
-	c.mu.RUnlock()
-}
+func (s *TranscodeSource) attach(c *Channel) { s.channel = c }
+
+// setGeneration is generational's one method; runAttempt calls it under the
+// channel's mu, before Run.
+func (s *TranscodeSource) setGeneration(gen uint64) { s.gen = gen }
 
 func (s *TranscodeSource) chunkSize() int {
 	if s.ChunkSize > 0 {
@@ -392,7 +392,10 @@ func (r *stderrReader) progress(line string) {
 			// :1185-1186, the successful-switch branch: buffering cleared
 			// and the clock forgotten. The process this reader belongs to
 			// is about to be killed, so the reset is for fidelity, not
-			// for the next record.
+			// for the next record: the switch moved the channel's source
+			// generation, and the gate at the top of this method drops
+			// every record this reader sees from now on. Neither stands in
+			// for the other.
 			r.detector.Reset()
 		} else {
 			s.log().Error("failed to switch to the next stream after a buffering timeout", "channel", s.channelID(), "retry_in", r.detector.Timeout)

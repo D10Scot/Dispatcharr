@@ -142,8 +142,8 @@ type Channel struct {
 	// because a failover rewrites it (input/manager.py:2160-2171's hset).
 	source SourceInfo
 	// sourceGen counts the switches applySwitch has made, under mu. A
-	// transcode child records it when it is attached (TranscodeSource.attach)
-	// and its stderr reader drops every progress record once it has moved on:
+	// transcode child is handed it as its attempt starts (generational, in
+	// runAttempt) and its stderr reader drops every progress record once it has moved on:
 	// the child is being killed, but Run drains its stderr pipe before it
 	// returns, and a sub-threshold record still in that pipe would otherwise
 	// re-report buffering against the source that replaced it, or time the
@@ -502,6 +502,18 @@ func (c *Channel) Local() Local {
 // attached to exactly the channel whose goroutine runs it.
 type attachable interface{ attach(*Channel) }
 
+// generational is the optional interface a Source implements to be told the
+// channel's source generation (Channel.sourceGen) its attempt runs under.
+// runAttempt calls it in the SAME critical section that publishes
+// cancelAttempt, which is the invariant it exists for: a running source that
+// has not been cancelled never carries a stale generation. An Advance before
+// that section is read as the new generation, and the source's records are
+// applied, as they were before the generation existed; an Advance after it
+// finds cancelAttempt and cancels the source. Reading the generation any
+// earlier -- in attach, say -- left a window in which an Advance neither
+// cancelled the source nor let its records through.
+type generational interface{ setGeneration(uint64) }
+
 // run is the channel's supervisor goroutine, the port of StreamManager.run
 // (input/manager.py:384-709). Exactly one per channel, started by the
 // manager.
@@ -704,6 +716,9 @@ func (c *Channel) runAttempt(ctx context.Context, source Source) error {
 	c.connStart = now
 	c.lastData = now
 	c.cancelAttempt = cancel
+	if g, ok := source.(generational); ok {
+		g.setGeneration(c.sourceGen)
+	}
 	c.mu.Unlock()
 
 	err := source.Run(attemptCtx, dataClock{c: c})
