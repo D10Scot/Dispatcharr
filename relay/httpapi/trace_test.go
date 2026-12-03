@@ -190,6 +190,7 @@ func TestTheFirstByteCanBeAKeepalive(t *testing.T) {
 	r := tracedRig(t, relaytest.ControlPlaneConfig{}, relaytest.Config{Rate: 4, DeadAirAfterBytes: buffer.TSPacketSize * 8},
 		map[string]any{"CONNECTION_TIMEOUT": 0.3, "channel_init_grace_period": 0.3, "HEALTH_CHECK_INTERVAL": 0.05, "KEEPALIVE_INTERVAL": 0.05})
 	r.Control.SetDelay(6 * time.Second) // no failover feeds the client first
+	t.Cleanup(func() { r.Control.SetDelay(0) })
 	response := r.tune(t, "/proxy/ts/stream/"+traceUUID, trustedHeader(traceUUID, false))
 	defer func() { _ = response.Body.Close() }()
 
