@@ -86,7 +86,7 @@ type TranscodeSource struct {
 // outside this package can point a source at a channel it does not run on.
 func (s *TranscodeSource) attach(c *Channel) { s.channel = c }
 
-// setGeneration is generational's one method; runAttempt calls it under the
+// setGeneration is attachable's second method; runAttempt calls it under the
 // channel's mu, before Run.
 func (s *TranscodeSource) setGeneration(gen uint64) { s.gen = gen }
 

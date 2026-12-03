@@ -142,7 +142,7 @@ type Channel struct {
 	// because a failover rewrites it (input/manager.py:2160-2171's hset).
 	source SourceInfo
 	// sourceGen counts the switches applySwitch has made, under mu. A
-	// transcode child is handed it as its attempt starts (generational, in
+	// transcode child is handed it as its attempt starts (attachable, in
 	// runAttempt) and its stderr reader drops every progress record once it has moved on:
 	// the child is being killed, but Run drains its stderr pipe before it
 	// returns, and a sub-threshold record still in that pipe would otherwise
@@ -500,19 +500,24 @@ func (c *Channel) Local() Local {
 // channel it runs on, for stats and state. TranscodeSource does; ProxySource
 // has nothing to report and does not. Checked once, in run, so a source is
 // attached to exactly the channel whose goroutine runs it.
-type attachable interface{ attach(*Channel) }
-
-// generational is the optional interface a Source implements to be told the
-// channel's source generation (Channel.sourceGen) its attempt runs under.
-// runAttempt calls it in the SAME critical section that publishes
-// cancelAttempt, which is the invariant it exists for: a running source that
+//
+// setGeneration is the same seam's second half: the channel's source
+// generation (Channel.sourceGen) the attempt runs under. ONE interface, not
+// two, so a wrapper that forwards attach but not setGeneration does not
+// satisfy attachable, is never attached, and fails on the first record of
+// the first tune, rather than silently after the first switch. runAttempt calls
+// setGeneration in the SAME critical section that publishes cancelAttempt,
+// which is the invariant it exists for: a running source that
 // has not been cancelled never carries a stale generation. An Advance before
 // that section is read as the new generation, and the source's records are
 // applied, as they were before the generation existed; an Advance after it
 // finds cancelAttempt and cancels the source. Reading the generation any
 // earlier -- in attach, say -- left a window in which an Advance neither
 // cancelled the source nor let its records through.
-type generational interface{ setGeneration(uint64) }
+type attachable interface {
+	attach(*Channel)
+	setGeneration(uint64)
+}
 
 // run is the channel's supervisor goroutine, the port of StreamManager.run
 // (input/manager.py:384-709). Exactly one per channel, started by the
@@ -716,8 +721,8 @@ func (c *Channel) runAttempt(ctx context.Context, source Source) error {
 	c.connStart = now
 	c.lastData = now
 	c.cancelAttempt = cancel
-	if g, ok := source.(generational); ok {
-		g.setGeneration(c.sourceGen)
+	if a, ok := source.(attachable); ok {
+		a.setGeneration(c.sourceGen)
 	}
 	c.mu.Unlock()
 

@@ -131,8 +131,8 @@ func (s countingRuns) attach(c *Channel) {
 // the channel: a wrapper that dropped it would leave the inner source on a
 // stale generation and its every progress record dropped.
 func (s countingRuns) setGeneration(gen uint64) {
-	if g, ok := s.inner.(generational); ok {
-		g.setGeneration(gen)
+	if a, ok := s.inner.(attachable); ok {
+		a.setGeneration(gen)
 	}
 }
 
