@@ -71,6 +71,10 @@ type TranscodeSource struct {
 	// tests written against it never armed, because the fields the tests
 	// set were not the fields the detector read.
 	channel *Channel
+	// gen is the channel's source generation when attach ran, read by this
+	// attempt's stderr reader to tell its own records from a superseded
+	// child's (Channel.sourceGen). Written before Run starts the reader.
+	gen uint64
 
 	mu    sync.Mutex
 	cause error
@@ -79,7 +83,12 @@ type TranscodeSource struct {
 // attach is the seam Channel.run uses to hand a source its channel. It is
 // unexported and the interface it satisfies is package-private, so nothing
 // outside this package can point a source at a channel it does not run on.
-func (s *TranscodeSource) attach(c *Channel) { s.channel = c }
+func (s *TranscodeSource) attach(c *Channel) {
+	s.channel = c
+	c.mu.RLock()
+	s.gen = c.sourceGen
+	c.mu.RUnlock()
+}
 
 func (s *TranscodeSource) chunkSize() int {
 	if s.ChunkSize > 0 {
@@ -345,8 +354,14 @@ func (r *stderrReader) progress(line string) {
 	if !ok {
 		return
 	}
-	if s.channel != nil {
-		s.channel.reportProgress(p)
+	// A record from a child the channel has switched away from is dropped
+	// whole -- its stats, and its speed before the detector sees it. Without
+	// this, a sub-threshold record still in the old child's pipe after a
+	// switch re-reported buffering against the new source (a second
+	// channel_buffering, and a state the new source's Steady never clears),
+	// or timed the old detector out and failed the new source over.
+	if s.channel != nil && !s.channel.reportProgress(s.gen, p) {
+		return
 	}
 	if p.Speed == nil {
 		return

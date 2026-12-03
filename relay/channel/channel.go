@@ -141,6 +141,14 @@ type Channel struct {
 	// source is what the channel is playing NOW. Guarded by mu since 2c-5,
 	// because a failover rewrites it (input/manager.py:2160-2171's hset).
 	source SourceInfo
+	// sourceGen counts the switches applySwitch has made, under mu. A
+	// transcode child records it when it is attached (TranscodeSource.attach)
+	// and its stderr reader drops every progress record once it has moved on:
+	// the child is being killed, but Run drains its stderr pipe before it
+	// returns, and a sub-threshold record still in that pipe would otherwise
+	// re-report buffering against the source that replaced it, or time the
+	// old detector out and fail the new source over.
+	sourceGen uint64
 	// stats is what a transcode process has reported (stats.go). Empty for
 	// the Proxy architecture, which spawns nothing -- parity-matrix row 29.
 	stats Stats

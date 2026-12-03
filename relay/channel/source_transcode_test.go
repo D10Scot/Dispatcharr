@@ -337,10 +337,7 @@ func slowTrickleTail(t *testing.T) {
 // hard way: a clock taken after the first poll saw buffering reddened 2 in
 // 8 under -race.)
 func TestASustainedSubThresholdSpeedFailsTheChannelOver(t *testing.T) {
-	// Stays serial: under parallel self-load a stale sub-threshold progress
-	// record from the OLD child's stderr, read after a successful switch, can
-	// re-report buffering (source_transcode.go ~361/381, failover.go ~355)
-	// and re-enter the switch. The product race is a separate later fix.
+	t.Parallel()
 	slowTrickleTail(t)
 	const apiMax = 10.0
 	path, _ := assetFile(t, 8)
@@ -844,3 +841,123 @@ func TestTranscodeSourceDefaultsMatchPython(t *testing.T) {
 }
 
 var _ = context.Background
+
+// staleRecord is one progress record off the slow-trickle capture, with the
+// speed swapped for the one the test needs.
+func staleRecord(speed string) string {
+	return "frame=  143 fps=142 q=-1.0 size=     327KiB time=00:00:05.50 bitrate= 487.3kbits/s speed=" + speed + " elapsed=0:00:01.01"
+}
+
+// staleReaderChannel is a running channel on a flowing primary (stream 1)
+// with a resolver holding `answers`, plus a stderr reader for a transcode
+// child attached to it the way runAttempt attaches one, driven line by line
+// on the test goroutine against an injected clock. No process is spawned:
+// the subject is what the reader does with a record that arrives AFTER its
+// child was superseded, and with a real child whether such a record is
+// still in the pipe when the SIGKILL lands is a matter of scheduling.
+func staleReaderChannel(t *testing.T, id string, answers []Resolved) (*Channel, *stderrReader, *time.Time, *eventLog, *fakeResolver) {
+	t.Helper()
+	events := &eventLog{}
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Events: events})
+	t.Cleanup(m.StopAll)
+	resolver := &fakeResolver{answers: answers}
+	ch, release := attachWith(t, m, id, flowingSource{}, transcodeTuning(1.0, time.Second), resolver)
+	t.Cleanup(release)
+	waitFor(t, "the channel to go active", 10*time.Second, func() bool { return ch.State() == StateActive })
+
+	now := time.Unix(1_700_000_000, 0)
+	src := &TranscodeSource{Command: "ffmpeg", URL: "http://provider.invalid/primary.ts"}
+	src.attach(ch)
+	reader := &stderrReader{source: src, cancel: func() {}, tool: ffmpeg.ToolFFmpeg, toolKnown: true,
+		detector: ffmpeg.Detector{Threshold: 1.0, Timeout: time.Second, Now: func() time.Time { return now }}}
+	return ch, reader, &now, events, resolver
+}
+
+// A STALE PROGRESS RECORD FROM THE SUPERSEDED CHILD MUST NOT PUT THE CHANNEL
+// BACK INTO BUFFERING. The reader's own buffering timeout switches the
+// channel to stream 2 and clears buffering; the old child is being killed,
+// but every record already in its stderr pipe is still read, because Run
+// waits for its reader before it returns. A sub-threshold one among them
+// used to land on the freshly reset detector as a NEW "buffering started":
+// a second channel_buffering event and the state back to buffering, against
+// a source that never buffered -- and a new source that stays at speed
+// reports Steady, never Ended, so nothing would take the state back. This is
+// the race that made TestASustainedSubThresholdSpeedFailsTheChannelOver
+// flaky under parallel load (#616).
+func TestAStaleProgressRecordFromASupersededChildDoesNotReportBufferingAfterTheSwitch(t *testing.T) {
+	t.Parallel()
+	ch, reader, now, events, resolver := staleReaderChannel(t, "stale-1", []Resolved{{
+		Source: flowingSource{},
+		Info:   SourceInfo{URL: "http://provider.invalid/alternate.ts", StreamID: 2, M3UProfileID: 1},
+	}})
+
+	reader.line(staleRecord("0.5x"))
+	if ch.State() != StateBuffering {
+		t.Fatalf("state = %s after a sub-threshold record, want buffering", ch.State())
+	}
+	*now = now.Add(2 * time.Second)
+	reader.line(staleRecord("0.6x"))
+	if ch.Source().StreamID != 2 || ch.State() != StateActive {
+		t.Fatalf("the buffering timeout left stream %d in state %s, want stream 2 active", ch.Source().StreamID, ch.State())
+	}
+
+	// The old child's next record, still in its pipe after the switch.
+	reader.line(staleRecord("0.4x"))
+	if got := ch.State(); got != StateActive {
+		t.Fatalf("state = %s after a stale record from the superseded child: its sub-threshold speed re-reported buffering against the new source", got)
+	}
+	if n := len(events.of("channel_buffering")); n != 1 {
+		t.Fatalf("channel_buffering raised %d times, want 1: a stale record from the superseded child raised it again after the switch", n)
+	}
+	if speed := ch.Stats().FFmpegSpeed; speed == nil || *speed != 0.6 {
+		t.Fatalf("ffmpeg_speed = %v, want 0.6: a stale record from the superseded child overwrote the stats after the switch", deref(speed))
+	}
+	// And a stale record back at speed is dropped too, rather than ending a
+	// buffering state the new source may have entered on its own.
+	reader.line(staleRecord("1.5x"))
+	if speed := ch.Stats().FFmpegSpeed; speed == nil || *speed != 0.6 {
+		t.Fatalf("ffmpeg_speed = %v, want 0.6: a stale at-speed record from the superseded child overwrote the stats", deref(speed))
+	}
+	if n := len(events.of("channel_failover")); n != 1 {
+		t.Fatalf("channel_failover raised %d times, want 1", n)
+	}
+	if n := len(resolver.requests()); n != 1 {
+		t.Fatalf("the resolver was asked %d times, want 1", n)
+	}
+}
+
+// The operator's half: an Advance supersedes a child that was already
+// buffering, and that child's next sub-threshold record, past the timeout,
+// used to time the OLD detector out and fail the channel over -- away from
+// the stream the operator had just chosen, asking the control plane on
+// behalf of a process that no longer feeds the channel.
+func TestAStaleProgressRecordFromASupersededChildCannotFailTheOperatorsChoiceOver(t *testing.T) {
+	t.Parallel()
+	ch, reader, now, events, resolver := staleReaderChannel(t, "stale-2", []Resolved{{
+		Source: flowingSource{},
+		Info:   SourceInfo{URL: "http://provider.invalid/third.ts", StreamID: 3, M3UProfileID: 1},
+	}})
+
+	reader.line(staleRecord("0.5x"))
+	if ch.State() != StateBuffering {
+		t.Fatalf("state = %s after a sub-threshold record, want buffering", ch.State())
+	}
+	if !ch.Advance(Resolved{
+		Source: flowingSource{},
+		Info:   SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1},
+	}, false) {
+		t.Fatal("the operator's switch was refused")
+	}
+
+	*now = now.Add(2 * time.Second)
+	reader.line(staleRecord("0.4x"))
+	if n := len(resolver.requests()); n != 0 {
+		t.Fatalf("the resolver was asked %d times: a stale record from the superseded child timed its detector out and failed the channel over", n)
+	}
+	if got := ch.Source().StreamID; got != 2 {
+		t.Fatalf("the channel is on stream %d, want the operator's stream 2: a stale record from the superseded child failed it over", got)
+	}
+	if n := len(events.of("channel_failover")); n != 0 {
+		t.Fatalf("channel_failover raised %d times, want 0", n)
+	}
+}
