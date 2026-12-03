@@ -127,6 +127,15 @@ func (s countingRuns) attach(c *Channel) {
 	}
 }
 
+// setGeneration forwards the attempt's source generation, as attach forwards
+// the channel: a wrapper that dropped it would leave the inner source on a
+// stale generation and its every progress record dropped.
+func (s countingRuns) setGeneration(gen uint64) {
+	if a, ok := s.inner.(attachable); ok {
+		a.setGeneration(gen)
+	}
+}
+
 // failingSource fails at connect time, every time, with a 404 -- Python's
 // HTTPStreamReader getting a 404 and closing the pipe at once.
 type failingSource struct{ runs *int32Counter }

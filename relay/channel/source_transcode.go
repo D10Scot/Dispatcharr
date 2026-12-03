@@ -71,6 +71,11 @@ type TranscodeSource struct {
 	// tests written against it never armed, because the fields the tests
 	// set were not the fields the detector read.
 	channel *Channel
+	// gen is the channel's source generation this attempt runs under, set by
+	// runAttempt through setGeneration and read by this attempt's stderr
+	// reader to tell its own records from a superseded child's
+	// (Channel.sourceGen). Written before Run starts the reader.
+	gen uint64
 
 	mu    sync.Mutex
 	cause error
@@ -80,6 +85,10 @@ type TranscodeSource struct {
 // unexported and the interface it satisfies is package-private, so nothing
 // outside this package can point a source at a channel it does not run on.
 func (s *TranscodeSource) attach(c *Channel) { s.channel = c }
+
+// setGeneration is attachable's second method; runAttempt calls it under the
+// channel's mu, before Run.
+func (s *TranscodeSource) setGeneration(gen uint64) { s.gen = gen }
 
 func (s *TranscodeSource) chunkSize() int {
 	if s.ChunkSize > 0 {
@@ -345,8 +354,14 @@ func (r *stderrReader) progress(line string) {
 	if !ok {
 		return
 	}
-	if s.channel != nil {
-		s.channel.reportProgress(p)
+	// A record from a child the channel has switched away from is dropped
+	// whole -- its stats, and its speed before the detector sees it. Without
+	// this, a sub-threshold record still in the old child's pipe after a
+	// switch re-reported buffering against the new source (a second
+	// channel_buffering, and a state the new source's Steady never clears),
+	// or timed the old detector out and failed the new source over.
+	if s.channel != nil && !s.channel.reportProgress(s.gen, p) {
+		return
 	}
 	if p.Speed == nil {
 		return
@@ -377,7 +392,10 @@ func (r *stderrReader) progress(line string) {
 			// :1185-1186, the successful-switch branch: buffering cleared
 			// and the clock forgotten. The process this reader belongs to
 			// is about to be killed, so the reset is for fidelity, not
-			// for the next record.
+			// for the next record: the switch moved the channel's source
+			// generation, and the gate at the top of this method drops
+			// every record this reader sees from now on. Neither stands in
+			// for the other.
 			r.detector.Reset()
 		} else {
 			s.log().Error("failed to switch to the next stream after a buffering timeout", "channel", s.channelID(), "retry_in", r.detector.Timeout)
