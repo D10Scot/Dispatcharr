@@ -260,24 +260,12 @@ func AdvanceHandler(deps ControlDeps) http.HandlerFunc {
 
 		ch := deps.Channels.Get(id)
 		if ch == nil || ch.Ended() {
-			// :477-482's not-found branch. Its diagnostics carry
-			// in_local_managers, in_local_buffers and a Redis key list; the
-			// first two are false here for the same reason they are false
-			// there, and the third names a scan there is no Redis for.
-			//
-			// A channel whose run loop has ended answers the same: it stays
+			// :477-482's not-found branch. A channel whose run loop has ended answers the same: it stays
 			// in the map until its last client leaves, but it has no manager
-			// to switch, and Advance would refuse. A channel that ends after
-			// this check and before Advance is answered as an unchanged URL
-			// is (Advance returns false), which nothing below distinguishes.
-			writeJSON(w, log, advancePayload{
-				Status:  "error",
-				Message: "Channel not found",
-				Diagnostics: map[string]any{
-					"in_local_managers": false,
-					"in_local_buffers":  false,
-				},
-			})
+			// to switch, and Advance would refuse. One that ends after this
+			// check -- an Advance queued on switchMu behind a failover that
+			// finds nothing is the usual way -- is caught after Advance.
+			writeChannelNotFound(w, log)
 			return
 		}
 
@@ -322,12 +310,24 @@ func AdvanceHandler(deps ControlDeps) http.HandlerFunc {
 			span.SetChannelID(ch.PK())
 		}
 		applied := ch.Advance(channel.Resolved{Source: source, Info: infoFrom(candidate)}, req.ResetTried)
-		if applied {
+		// switchingEnded never goes back to false, so a refusal for an ended
+		// channel is always visible here: the Advance waited on switchMu
+		// behind a run-loop failover, and the loop gave up first.
+		ended := !applied && ch.Ended()
+		switch {
+		case applied:
 			span.SetOutcome(telemetry.OutcomeApplied)
-		} else {
+		case ended:
+			span.SetOutcome(telemetry.OutcomeRefused)
+		default:
 			span.SetOutcome(telemetry.OutcomeUnchanged)
 		}
 		span.End()
+		if ended {
+			log.Info("the operator switch was refused: the channel ended", "channel", id)
+			writeChannelNotFound(w, log)
+			return
+		}
 		// change_stream_url reports SUCCESS for an unchanged URL even though
 		// update_url returned False: ":487-490 -- update_url() returns False
 		// for same URL; still success so metadata refreshes". The relay has
@@ -344,6 +344,22 @@ func AdvanceHandler(deps ControlDeps) http.HandlerFunc {
 			MetadataUpdated: &updated,
 		})
 	}
+}
+
+// writeChannelNotFound is change_stream_url's not-found answer
+// (channel_service.py:477-482). Its diagnostics carry in_local_managers,
+// in_local_buffers and a Redis key list; the first two are false here for
+// the same reason they are false there, and the third names a scan there is
+// no Redis for.
+func writeChannelNotFound(w http.ResponseWriter, log *slog.Logger) {
+	writeJSON(w, log, advancePayload{
+		Status:  "error",
+		Message: "Channel not found",
+		Diagnostics: map[string]any{
+			"in_local_managers": false,
+			"in_local_buffers":  false,
+		},
+	})
 }
 
 // advanceSource rebuilds the control.Source shape the tune path already knows

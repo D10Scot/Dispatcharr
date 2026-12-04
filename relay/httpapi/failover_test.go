@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -328,7 +329,9 @@ func (endedChannelSource) Run(context.Context, io.Writer) error {
 // An advance for a channel whose run loop has ended answers as an unknown
 // channel does. The ended channel stays in the registry while a client is
 // still attached, but nothing is left to run a switch; the relay answered
-// as if it might, and Advance parked a source nothing would adopt.
+// success, and Advance parked a source nothing would adopt. The channel
+// carries the package's own resolver, so the request reaches Advance as a
+// tuned channel's does.
 func TestAnAdvanceForAnEndedChannelAnswersChannelNotFound(t *testing.T) {
 	t.Parallel()
 	r := fanRig(t, relaytest.Config{}, nil)
@@ -343,6 +346,12 @@ func TestAnAdvanceForAnEndedChannelAnswersChannelNotFound(t *testing.T) {
 				KeepaliveInterval: 500 * time.Millisecond, MaxKeepalive: 300 * time.Second,
 			},
 			Info: channel.SourceInfo{URL: "http://provider.invalid/primary.ts", StreamID: 1, M3UProfileID: 1},
+			Resolver: &resolver{
+				control: &control.Client{Secret: testSecret, BaseURL: r.Control.URL(), HTTP: control.NewHTTPClient()},
+				id:      "c-ended",
+				build:   sourceBuilder{kind: control.KindProxy},
+				log:     slog.Default(),
+			},
 		}, nil
 	})
 	if err != nil {

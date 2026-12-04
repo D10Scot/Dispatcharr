@@ -1,6 +1,7 @@
 package relaytest
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -250,6 +251,11 @@ type ControlPlane struct {
 	holders     map[int][]string
 	nextCalls   int
 	releaseGate chan struct{}
+
+	// nextHold, when set, holds every failover next-source call until it
+	// closes, after signalling nextHeld (HoldFailovers).
+	nextHold chan struct{}
+	nextHeld chan struct{}
 }
 
 // AuthorizeDecision is what the fake answers POST
@@ -430,7 +436,19 @@ func NewControlPlane(cfg ControlPlaneConfig) *ControlPlane {
 		forced := c.status
 		delay := c.delay
 		wake := c.delayWake
+		hold, held := c.nextHold, c.nextHeld
 		c.mu.Unlock()
+
+		if hold != nil && strings.HasSuffix(r.URL.Path, "/next-source") && bytes.Contains(body, []byte(`"reason":"failover"`)) {
+			select {
+			case held <- struct{}{}:
+			default:
+			}
+			select {
+			case <-hold:
+			case <-c.closing:
+			}
+		}
 
 		if delay == 0 {
 			delay = cfg.Delay
@@ -883,6 +901,23 @@ func (c *ControlPlane) Holders(profile int) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]string(nil), c.holders[profile]...)
+}
+
+// HoldFailovers makes every LATER failover next-source call (reason
+// "failover"; a tune's own call is not held) wait, after it is recorded and
+// before it is answered, until the returned open is called. held receives
+// once per held call (buffered one deep, extra signals dropped), so a test
+// knows a failover is inside the control plane. open is idempotent;
+// register t.Cleanup(open) after building the rig.
+func (c *ControlPlane) HoldFailovers() (held <-chan struct{}, open func()) {
+	gate := make(chan struct{})
+	signal := make(chan struct{}, 1)
+	var once sync.Once
+	c.mu.Lock()
+	c.nextHold = gate
+	c.nextHeld = signal
+	c.mu.Unlock()
+	return signal, func() { once.Do(func() { close(gate) }) }
 }
 
 // HoldReleases makes every LATER release POST wait, after it is recorded and

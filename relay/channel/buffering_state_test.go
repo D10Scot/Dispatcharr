@@ -1462,3 +1462,151 @@ func TestAParkedOperatorSwitchAtTheSwitchBudgetRunsAndNothingFailsOverPastIt(t *
 	default:
 	}
 }
+
+// pastTheBudget is a channel whose one allowed switch (MaxStreamSwitches 0)
+// was spent by a max_retries_exceeded failover, and on which an operator's
+// switch parked from the "stream switch budget spent" record was adopted:
+// first is running, past the budget.
+func pastTheBudget(t *testing.T, id string, first Source, started func(*testing.T)) (*Channel, *fakeResolver) {
+	t.Helper()
+	var seen atomic.Int32
+	var chp atomic.Pointer[Channel]
+	applied := make(chan bool, 1)
+	handler := onLogHandler{msg: "stream switch budget spent", n: 1, seen: &seen, do: func(time.Time) {
+		applied <- chp.Load().Advance(operatorSwitch(first), false)
+	}}
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Log: slog.New(handler)})
+	t.Cleanup(m.StopAll)
+	old := newEndableTranscode("http://provider.invalid/primary.ts")
+	resolver := &fakeResolver{answers: []Resolved{
+		{Source: newHeldTranscode(nil), Info: SourceInfo{URL: "http://provider.invalid/alternate.ts", StreamID: 3, M3UProfileID: 1}},
+		{Source: newHeldTranscode(nil), Info: SourceInfo{URL: "http://provider.invalid/fourth.ts", StreamID: 4, M3UProfileID: 1}},
+	}}
+	tuning := testTuning()
+	tuning.MaxRetries = 1
+	tuning.MaxStreamSwitches = 0
+	ch, release := attachWith(t, m, id, old, tuning, resolver)
+	t.Cleanup(release)
+	chp.Store(ch)
+	old.awaitRun(t)
+	old.end <- errors.New("upstream reset")
+	if !awaitApplied(t, applied, `the "stream switch budget spent" record`) {
+		t.Fatal("the first operator switch was refused")
+	}
+	started(t)
+	return ch, resolver
+}
+
+// A SECOND OPERATOR SWITCH ON A CHANNEL RUNNING PAST ITS SWITCH BUDGET IS
+// ADOPTED. An operator's switch is uncounted, so a channel that gave up its
+// last counted switch still runs the operator's source. The run loop judged
+// the budget at the top of every outer pass, so the pass a second Advance
+// started (its adoption breaks the inner loop) found the count past the
+// bound and ended the channel: the Advance returned true, its source never
+// ran, and a channel that was playing ended in error.
+func TestASecondOperatorSwitchPastTheSwitchBudgetIsAdopted(t *testing.T) {
+	t.Parallel()
+	first := newHeldTranscode(nil)
+	ch, resolver := pastTheBudget(t, "second-switch-past-budget", first, func(t *testing.T) { first.awaitRun(t) })
+
+	second := newHeldTranscode(nil)
+	ok := ch.Advance(Resolved{Source: second, Info: SourceInfo{URL: "http://provider.invalid/second.ts", StreamID: 6, M3UProfileID: 1}}, false)
+	if !ok {
+		t.Fatalf("the second operator switch was refused (state %s): a channel running an operator's source past its budget took no further operator switch", ch.State())
+	}
+	select {
+	case ctx := <-second.started:
+		if ctx.Err() != nil {
+			t.Fatalf("the second operator source was cancelled at once: %v", ctx.Err())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the second operator source never ran though its Advance returned true: the pass its adoption started found the switch count past the budget and ended the channel (state %s, ended %v, metadata stream %d, parked %d)", ch.State(), ch.Ended(), ch.Source().StreamID, ch.pendingForTest())
+	}
+	if got := ch.State(); got == StateError {
+		t.Errorf("state = %s while the second operator source runs", got)
+	}
+	if n := len(resolver.requests()); n != 1 {
+		t.Errorf("next-source was asked %d times, want 1", n)
+	}
+}
+
+// A CHANNEL PAST ITS SWITCH BUDGET STILL GIVES UP ON ITS NEXT REAL FAILURE,
+// after a second operator switch as after the first: the source it runs
+// failing is what brings the loop back to give up, without a failover past
+// the budget.
+func TestAChannelPastTheSwitchBudgetGivesUpOnItsNextFailure(t *testing.T) {
+	t.Parallel()
+	first := newHeldTranscode(nil)
+	ch, resolver := pastTheBudget(t, "past-budget-gives-up", first, func(t *testing.T) { first.awaitRun(t) })
+
+	second := newEndableTranscode("http://provider.invalid/second.ts")
+	if !ch.Advance(Resolved{Source: second, Info: SourceInfo{URL: "http://provider.invalid/second.ts", StreamID: 6, M3UProfileID: 1}}, false) {
+		t.Fatal("the second operator switch was refused")
+	}
+	select {
+	case <-second.started:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the second operator source never ran (state %s)", ch.State())
+	}
+	second.end <- errors.New("upstream reset")
+	waitFor(t, "the channel to give up after the source past the budget failed", 10*time.Second, func() bool { return ch.State() == StateError })
+	if n := len(resolver.requests()); n != 1 {
+		t.Errorf("next-source was asked %d times, want 1: the run loop failed over past the spent switch budget", n)
+	}
+	if !ch.Ended() {
+		t.Error("Ended() = false after the channel gave up")
+	}
+}
+
+// stopLingeringSource returns only once its channel has been stopped, after its
+// attempt was cancelled: an attempt an operator's Advance cancelled that is
+// still returning when the stop lands (a real ffmpeg takes up to
+// ffmpeg.KillWait).
+type stopLingeringSource struct {
+	ch      *atomic.Pointer[Channel]
+	started chan struct{}
+}
+
+func (s stopLingeringSource) Run(ctx context.Context, _ io.Writer) error {
+	s.started <- struct{}{}
+	<-ctx.Done()
+	<-s.ch.Load().ctx.Done()
+	return ctx.Err()
+}
+
+// A CHANNEL STOPPED WITH A SOURCE PARKED REFUSES A LATER ADVANCE. The stop
+// exit went through endSwitching, which adopts a parked source rather than
+// closing; the park was dropped and the channel left open, so a later
+// Advance was accepted, parked and announced on a stopped channel.
+func TestAChannelStoppedWithASourceParkedRefusesALaterAdvance(t *testing.T) {
+	t.Parallel()
+	events := &eventLog{}
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Events: events})
+	t.Cleanup(m.StopAll)
+	var chp atomic.Pointer[Channel]
+	src := stopLingeringSource{ch: &chp, started: make(chan struct{}, 1)}
+	ch, release := attachWith(t, m, "stop-with-park", src, testTuning(), &fakeResolver{})
+	t.Cleanup(release)
+	chp.Store(ch)
+	select {
+	case <-src.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the source never ran")
+	}
+	if !ch.Advance(operatorSwitch(newHeldTranscode(nil)), false) {
+		t.Fatal("the first operator switch was refused on a running channel")
+	}
+	if !m.Stop("stop-with-park") {
+		t.Fatal("the channel was not stopped")
+	}
+	third := Resolved{Source: newHeldTranscode(nil), Info: SourceInfo{URL: "http://provider.invalid/third.ts", StreamID: 5, M3UProfileID: 1}}
+	if ch.Advance(third, false) {
+		t.Errorf("Advance returned true on a channel stopped with a source parked (ended %v, parked %d): the stop exit adopted the park instead of closing the channel to switching", ch.Ended(), ch.pendingForTest())
+	}
+	if n := len(events.of("stream_switch")); n != 1 {
+		t.Errorf("stream_switch raised %d times, want 1 (the switch before the stop)", n)
+	}
+	if got := ch.pendingForTest(); got != 0 {
+		t.Errorf("parked stream = %d on a stopped channel, want none", got)
+	}
+}
