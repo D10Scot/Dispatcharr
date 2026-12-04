@@ -263,10 +263,10 @@
 # scripts/check_floor_raise.sh (go-tests.yml) requires them and caps the new missing at
 # their sum. --gate and --write-floor ignore both and never hash them.
 shape=go-race-per-package/v1
-statements=7223
-missing=705
-percent=90.24
-measured=2026-09-29
+statements=7471
+missing=590
+percent=92.10
+measured=2026-12-04
 runs=12
 packages=837a5e4fdc67
 package_count=14
