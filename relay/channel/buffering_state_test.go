@@ -623,11 +623,12 @@ func backoffAdvance(t *testing.T, id string, failures int, advance func(do func(
 // while the run loop waits out a retry backoff has no attempt to cancel; the
 // loop waited the backoff out (up to three seconds) before it noticed the
 // parked source. The Advance here lands mid-wait, from a goroutine, 50 ms
-// into a 500 ms backoff; the operator's source must start before the
-// backoff would have ended.
+// into the fourth failure's 1 s backoff (long enough that a loaded -race
+// run cannot push the goroutine past it); the operator's source must start
+// before the backoff would have ended.
 func TestAnOperatorAdvanceDuringTheRetryBackoffCutsItShort(t *testing.T) {
 	t.Parallel()
-	elapsed, wait := backoffAdvance(t, "advance-mid-backoff", 2, func(do func()) {
+	elapsed, wait := backoffAdvance(t, "advance-mid-backoff", 4, func(do func()) {
 		go func() {
 			time.Sleep(50 * time.Millisecond)
 			do()
@@ -639,10 +640,11 @@ func TestAnOperatorAdvanceDuringTheRetryBackoffCutsItShort(t *testing.T) {
 }
 
 // The same, with the Advance made before the wait begins (from the record
-// that announces it): the drain of a stale signal must not swallow it.
+// that announces the fourth failure's 1 s backoff): the drain of a stale
+// signal must not swallow it.
 func TestAnOperatorAdvanceJustBeforeTheRetryBackoffSkipsIt(t *testing.T) {
 	t.Parallel()
-	elapsed, wait := backoffAdvance(t, "advance-before-backoff", 1, func(do func()) { do() })
+	elapsed, wait := backoffAdvance(t, "advance-before-backoff", 4, func(do func()) { do() })
 	if elapsed >= wait {
 		t.Fatalf("the operator's source started %v after the backoff was announced, want under the %v backoff: the operator's switch parked before the wait began and the wait ran anyway", elapsed, wait)
 	}
