@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -315,4 +316,51 @@ func (r *roundTripStamps) deadlines() []time.Time {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]time.Time(nil), r.dl...)
+}
+
+// endedChannelSource fails every attempt at once.
+type endedChannelSource struct{}
+
+func (endedChannelSource) Run(context.Context, io.Writer) error {
+	return errors.New("upstream reset")
+}
+
+// An advance for a channel whose run loop has ended answers as an unknown
+// channel does. The ended channel stays in the registry while a client is
+// still attached, but nothing is left to run a switch; the relay answered
+// as if it might, and Advance parked a source nothing would adopt.
+func TestAnAdvanceForAnEndedChannelAnswersChannelNotFound(t *testing.T) {
+	t.Parallel()
+	r := fanRig(t, relaytest.Config{}, nil)
+	ch, release, err := r.Manager.Attach("c-ended", &channel.Client{ID: "client-a", UserID: "0", OutputFormat: "mpegts"}, func() (channel.Started, error) {
+		return channel.Started{
+			Source: endedChannelSource{},
+			Tuning: channel.Tuning{
+				ChunkBytes: buffer.TSPacketSize * 4, Retention: time.Minute,
+				ConnectionTimeout: 10 * time.Second, HealthCheckInterval: 5 * time.Second,
+				InitGracePeriod: 60 * time.Second, MaxRetries: 1, RetryWindow: 1800 * time.Second,
+				StableThreshold: 30 * time.Second, MaxStreamSwitches: 10, ClientTimeout: 40 * time.Second,
+				KeepaliveInterval: 500 * time.Millisecond, MaxKeepalive: 300 * time.Second,
+			},
+			Info: channel.SourceInfo{URL: "http://provider.invalid/primary.ts", StreamID: 1, M3UProfileID: 1},
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	t.Cleanup(release)
+	waitFor(t, "the channel to end in error", 10*time.Second, func() bool { return ch.State() == channel.StateError })
+
+	status, raw := r.internalCall(t, http.MethodPost,
+		"/proxy/relay/channels/c-ended/advance", advanceBody(t, "http://provider.invalid/x.ts", 2, false))
+	if status != http.StatusOK {
+		t.Fatalf("an advance for an ended channel answered %d, want 200 with an error body: %s", status, raw)
+	}
+	body := decodeObject(t, raw)
+	if body["status"] != "error" || body["message"] != "Channel not found" {
+		t.Errorf("an advance for an ended channel answered %s, want the unknown-channel shape: the ended channel was treated as one that could still switch", raw)
+	}
+	if got := ch.Source().StreamID; got != 1 {
+		t.Errorf("the ended channel's metadata names stream %d, want 1", got)
+	}
 }

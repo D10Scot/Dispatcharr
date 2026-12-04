@@ -259,11 +259,17 @@ func AdvanceHandler(deps ControlDeps) http.HandlerFunc {
 		}
 
 		ch := deps.Channels.Get(id)
-		if ch == nil {
+		if ch == nil || ch.Ended() {
 			// :477-482's not-found branch. Its diagnostics carry
 			// in_local_managers, in_local_buffers and a Redis key list; the
 			// first two are false here for the same reason they are false
 			// there, and the third names a scan there is no Redis for.
+			//
+			// A channel whose run loop has ended answers the same: it stays
+			// in the map until its last client leaves, but it has no manager
+			// to switch, and Advance would refuse. A channel that ends after
+			// this check and before Advance is answered as an unchanged URL
+			// is (Advance returns false), which nothing below distinguishes.
 			writeJSON(w, log, advancePayload{
 				Status:  "error",
 				Message: "Channel not found",

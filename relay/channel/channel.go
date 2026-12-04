@@ -183,6 +183,10 @@ type Channel struct {
 	currentStreamID  int
 	failoverDegraded bool
 	pending          *Resolved
+	// switchingEnded is set, under switchMu and mu, when the run loop gives
+	// up (endSwitching): no source is parked and none will run, so Advance
+	// refuses from then on rather than parking a source nothing will adopt.
+	switchingEnded bool
 	// advanced is Advance's signal to a retry backoff (backoff), buffered
 	// one deep; nil on a bare test Channel, where sends fall to default.
 	advanced chan struct{}
@@ -578,7 +582,28 @@ func (c *Channel) run(ctx context.Context, first Source) {
 
 	source := first
 	var last error
-	for ctx.Err() == nil && c.switchCount() <= c.tuning.MaxStreamSwitches {
+	// exhausted is the run loop giving up: the switch budget is spent, or a
+	// max_retries_exceeded failover found no alternate. It gives up only
+	// through endSwitching, which adopts a source an operator's Advance
+	// parked meanwhile (one queued on switchMu behind the failover, say)
+	// instead of ending the channel with it parked, and otherwise closes
+	// the channel to Advance in the same critical section.
+	exhausted := false
+	for ctx.Err() == nil {
+		if !exhausted && c.switchCount() > c.tuning.MaxStreamSwitches {
+			c.log.Warn("stream switch budget spent", "channel", c.id, "switches", c.switchCount(), "max", c.tuning.MaxStreamSwitches)
+			exhausted = true
+		}
+		if exhausted {
+			resolved := c.endSwitching()
+			if resolved == nil {
+				break
+			}
+			// An operator's switch is not counted, so its source runs even
+			// past the budget; when it fails, the loop comes back here.
+			source = resolved.Source
+			exhausted = false
+		}
 		urlFailed := false
 		for ctx.Err() == nil && c.failureCount() < c.tuning.MaxRetries && !urlFailed && !c.flagSet(&c.needsSwitch) {
 			if resolved := c.takePending(); resolved != nil {
@@ -592,10 +617,11 @@ func (c *Channel) run(ctx context.Context, first Source) {
 				// is after an attempt, and BEFORE the attempt is announced:
 				// a channel_reconnect or "connection attempt" here would name
 				// an attempt that is never made. An Advance after this check
-				// finds the attempt's cancel once runAttempt publishes it;
-				// the statements between the two are the residual window
-				// TestARunningUncancelledSourceNeverCarriesAStaleSourceGeneration
-				// pins.
+				// either finds the attempt's cancel once runAttempt publishes
+				// it, or is seen by runAttempt in the critical section that
+				// publishes it, which then returns before Run. Only the
+				// announcement below can still name an attempt such an
+				// Advance cuts short.
 				source = resolved.Source
 				break
 			}
@@ -683,7 +709,14 @@ func (c *Channel) run(ctx context.Context, first Source) {
 			break
 		}
 
-		if c.takeFlag(&c.needsSwitch) {
+		needsSwitch := c.takeFlag(&c.needsSwitch)
+		if (needsSwitch || urlFailed) && c.switchCount() > c.tuning.MaxStreamSwitches {
+			// Only after an operator's source adopted past the budget: no
+			// failover past it. The loop's top gives up, or adopts a newer
+			// park.
+			continue
+		}
+		if needsSwitch {
 			// :428-438: the health monitor's switch.
 			if resolved, parked, ok := c.failover(ctx, "health_monitor"); ok {
 				if !parked {
@@ -706,12 +739,16 @@ func (c *Channel) run(ctx context.Context, first Source) {
 				continue
 			}
 			c.log.Error("no alternative stream after the switch attempts", "channel", c.id, "switches", c.switchCount())
-			break
+			exhausted = true
+			continue
 		}
 	}
 
 	switch {
 	case ctx.Err() != nil:
+		// A stopped channel takes no switch either: whatever is parked is
+		// dropped, and a later Advance is refused.
+		c.endSwitching()
 		c.log.Info("channel stopped", "channel", c.id)
 		c.setState(StateStopped, nil)
 	default:
@@ -760,6 +797,18 @@ func (c *Channel) runAttempt(ctx context.Context, source Source) error {
 	c.reportBuffering(false)
 
 	c.mu.Lock()
+	if c.pending != nil {
+		// An operator's Advance parked a source after the run loop's
+		// pre-attempt check and before this publication, and found no
+		// cancel to call. Running the source it replaced would play it
+		// under the operator's metadata and generation, and a healthy one
+		// would never return to let the park be adopted. Checked in the
+		// same critical section that publishes the cancel, so every park
+		// either finds the cancel or is seen here; returning before Run
+		// spawns nothing, and the loop's post-attempt check adopts it.
+		c.mu.Unlock()
+		return nil
+	}
 	now := c.now()
 	c.connected = true
 	c.healthy = true
@@ -778,6 +827,30 @@ func (c *Channel) runAttempt(ctx context.Context, source Source) error {
 	c.cancelAttempt = nil
 	c.mu.Unlock()
 	return err
+}
+
+// endSwitching is the run loop giving up, exclusive with Advance under
+// switchMu: it adopts a parked source if there is one, and otherwise marks
+// the channel ended to switching, so an Advance that takes switchMu after
+// it is refused rather than parking a source nothing will run.
+func (c *Channel) endSwitching() *Resolved {
+	c.switchMu.Lock()
+	defer c.switchMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if resolved := c.takePendingLocked(); resolved != nil {
+		return resolved
+	}
+	c.switchingEnded = true
+	return nil
+}
+
+// Ended reports that the run loop has given up or stopped, so the channel
+// takes no further switch (Advance returns false).
+func (c *Channel) Ended() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.switchingEnded
 }
 
 // switchCount, countSwitch and resetSwitches are the switch counter's three
