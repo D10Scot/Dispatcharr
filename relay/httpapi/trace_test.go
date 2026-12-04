@@ -813,3 +813,47 @@ func assertSwitchOutcome(t *testing.T, rec *telemetrytest.Recorder, want string)
 		t.Errorf("relay.stream_switch outcome = %v, want %s: a refusal for an ended channel is not an unchanged URL", got[0].Attrs["mino.outcome"], want)
 	}
 }
+
+// AN ADVANCE FOR A CHANNEL ALREADY ENDED IS REFUSED BEFORE ANY SOURCE IS
+// BUILT, WITH THE SAME SPAN, RECORD AND ANSWER AS ONE THAT ENDS WHILE ITS
+// ADVANCE WAITS. The handler's pre-Advance Ended() check answers "Channel
+// not found" and ends a relay.stream_switch span refused. The first request
+// names an HLS URL with no ffmpeg_stream_profile, which the Proxy builder
+// cannot build: had the handler gone on to build a source (and, after it,
+// call Advance), it would answer "Stream switch failed" and start no span.
+// The second names a buildable URL, and is refused the same way.
+//
+// Not parallel: it installs the telemetry recorder.
+func TestAnAdvanceForAChannelAlreadyEndedIsRefusedBeforeASourceIsBuilt(t *testing.T) {
+	rec := telemetrytest.Install(t)
+	r := fanRig(t, relaytest.Config{}, nil)
+	operator := relaytest.NewUpstream(relaytest.Config{Payload: relaytest.SyntheticTS(rigAssetPackets, 0x100)})
+	t.Cleanup(operator.Close)
+	ch := attachEndedChannel(t, r, "c-already-ended")
+	waitFor(t, "the channel to end", 10*time.Second, ch.Ended)
+
+	path := "/proxy/relay/channels/c-already-ended/advance"
+	for i, url := range []string{"http://provider.invalid/live.m3u8", operator.URL()} {
+		status, raw := r.internalCall(t, http.MethodPost, path, advanceBody(t, url, 2, false))
+		if status != http.StatusOK {
+			t.Fatalf("advance %d answered %d: %s", i+1, status, raw)
+		}
+		body := decodeObject(t, raw)
+		if body["status"] != "error" || body["message"] != "Channel not found" {
+			t.Fatalf("advance %d (%s) answered %s, want Channel not found: the handler built a source for a channel already ended instead of refusing it first", i+1, url, raw)
+		}
+		got := spansNamed(rec, telemetry.SpanStreamSwitch)
+		if len(got) != i+1 || !got[i].Ended {
+			t.Fatalf("after advance %d, relay.stream_switch spans = %+v, want %d ended: the pre-Advance refusal recorded no span", i+1, got, i+1)
+		}
+		if got[i].Attrs["mino.outcome"] != telemetry.OutcomeRefused {
+			t.Errorf("advance %d: relay.stream_switch outcome = %v, want %s", i+1, got[i].Attrs["mino.outcome"], telemetry.OutcomeRefused)
+		}
+	}
+	if n := operator.Requests(); n != 0 {
+		t.Errorf("the operator's upstream was contacted %d times for a channel already ended", n)
+	}
+	if got := ch.Source().StreamID; got != 1 {
+		t.Errorf("the ended channel's metadata names stream %d, want 1", got)
+	}
+}

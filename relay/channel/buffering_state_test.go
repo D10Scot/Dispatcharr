@@ -1469,13 +1469,22 @@ func TestAParkedOperatorSwitchAtTheSwitchBudgetRunsAndNothingFailsOverPastIt(t *
 // first is running, past the budget.
 func pastTheBudget(t *testing.T, id string, first Source, started func(*testing.T)) (*Channel, *fakeResolver) {
 	t.Helper()
+	return pastTheBudgetWith(t, id, first, started, ManagerConfig{}, nil)
+}
+
+// pastTheBudgetWith is pastTheBudget with the manager's events (and any
+// other config but its log and budget) and a hook on the channel's tuning.
+func pastTheBudgetWith(t *testing.T, id string, first Source, started func(*testing.T), cfg ManagerConfig, tune func(*Tuning)) (*Channel, *fakeResolver) {
+	t.Helper()
 	var seen atomic.Int32
 	var chp atomic.Pointer[Channel]
 	applied := make(chan bool, 1)
 	handler := onLogHandler{msg: "stream switch budget spent", n: 1, seen: &seen, do: func(time.Time) {
 		applied <- chp.Load().Advance(operatorSwitch(first), false)
 	}}
-	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Log: slog.New(handler)})
+	cfg.BudgetBytes = buffer.TSPacketSize * 400
+	cfg.Log = slog.New(handler)
+	m := NewManager(cfg)
 	t.Cleanup(m.StopAll)
 	old := newEndableTranscode("http://provider.invalid/primary.ts")
 	resolver := &fakeResolver{answers: []Resolved{
@@ -1485,6 +1494,9 @@ func pastTheBudget(t *testing.T, id string, first Source, started func(*testing.
 	tuning := testTuning()
 	tuning.MaxRetries = 1
 	tuning.MaxStreamSwitches = 0
+	if tune != nil {
+		tune(&tuning)
+	}
 	ch, release := attachWith(t, m, id, old, tuning, resolver)
 	t.Cleanup(release)
 	chp.Store(ch)
@@ -1608,5 +1620,74 @@ func TestAChannelStoppedWithASourceParkedRefusesALaterAdvance(t *testing.T) {
 	}
 	if got := ch.pendingForTest(); got != 0 {
 		t.Errorf("parked stream = %d on a stopped channel, want none", got)
+	}
+}
+
+// THE SWITCH BUDGET BOUNDS A HEALTH-MONITOR SWITCH. With MAX_STREAM_SWITCHES
+// 0, a source that stalls into a health_monitor failover spends the one
+// switch the bound allows (the switch itself happens), and the loop gives up
+// before the alternate runs: the budget is judged where the health_monitor
+// failover spends it, as it is after max_retries_exceeded.
+func TestMaxStreamSwitchesBoundsAHealthMonitorSwitch(t *testing.T) {
+	t.Parallel()
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
+	t.Cleanup(m.StopAll)
+	alternate := &int32Counter{}
+	resolver := &fakeResolver{answers: []Resolved{{Source: flowingSource{runs: alternate}, Info: SourceInfo{URL: "http://provider.invalid/alt.ts", StreamID: 2}}}}
+	source := scriptedSource{script: []string{"deadair"}, n: &atomic.Int32{}, attempts: make(chan string, 8)}
+	tuning := deadAirTuning()
+	tuning.MaxStreamSwitches = 0
+	ch, release := attachWith(t, m, "health-bound", source, tuning, resolver)
+	t.Cleanup(release)
+	select {
+	case <-ch.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the channel never ended within 10s (state %q, resolver asked %d times, alternate runs %d): the bound of zero ends the loop after the health monitor's switch", ch.State(), len(resolver.requests()), alternate.get())
+	}
+	if ch.State() != StateError {
+		t.Fatalf("state = %q, want error: the bound of zero ends the loop after the health monitor's switch", ch.State())
+	}
+	if n := len(resolver.requests()); n != 1 {
+		t.Fatalf("the resolver was asked %d times, want 1: the health_monitor switch itself happens", n)
+	}
+	if alternate.get() != 0 {
+		t.Fatal("the alternate ran: the health_monitor switch spent the budget and the loop went on past it")
+	}
+}
+
+// AN OPERATOR'S SOURCE PAST THE SWITCH BUDGET THAT STALLS ENDS THE CHANNEL
+// WITHOUT A FAILOVER, though an alternate is still there. The health monitor
+// raises needs_switch on it; the guard before the run loop's failovers finds
+// the budget spent and gives up, so next-source is not asked again and no
+// further stream_switch is raised.
+func TestAnOperatorSourcePastTheSwitchBudgetThatStallsEndsTheChannel(t *testing.T) {
+	t.Parallel()
+	events := &eventLog{}
+	stall := scriptedSource{script: []string{"deadair"}, n: &atomic.Int32{}, attempts: make(chan string, 8)}
+	ch, resolver := pastTheBudgetWith(t, "past-budget-stalls", stall, func(t *testing.T) {
+		select {
+		case <-stall.attempts:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the operator's stalling source never ran")
+		}
+	}, ManagerConfig{Events: events}, func(tuning *Tuning) {
+		d := deadAirTuning()
+		tuning.ConnectionTimeout = d.ConnectionTimeout
+		tuning.HealthCheckInterval = d.HealthCheckInterval
+	})
+	switches := len(events.of("stream_switch"))
+	select {
+	case <-ch.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the channel never ended within 10s after the operator's source stalled (state %q, next-source asked %d times)", ch.State(), len(resolver.requests()))
+	}
+	if n := len(resolver.requests()); n != 1 {
+		t.Errorf("next-source was asked %d times, want 1: the health monitor's switch on a source past the budget failed over past it", n)
+	}
+	if got := ch.State(); got != StateError {
+		t.Errorf("state = %s, want error", got)
+	}
+	if n := len(events.of("stream_switch")); n != switches {
+		t.Errorf("stream_switch raised %d times after the stall, want 0: a switch was made past the budget", n-switches)
 	}
 }

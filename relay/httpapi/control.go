@@ -259,13 +259,22 @@ func AdvanceHandler(deps ControlDeps) http.HandlerFunc {
 		}
 
 		ch := deps.Channels.Get(id)
-		if ch == nil || ch.Ended() {
-			// :477-482's not-found branch. A channel whose run loop has ended answers the same: it stays
-			// in the map until its last client leaves, but it has no manager
-			// to switch, and Advance would refuse. One that ends after this
-			// check -- an Advance queued on switchMu behind a failover that
-			// finds nothing is the usual way -- is caught after Advance.
+		if ch == nil {
+			// :477-482's not-found branch.
 			writeChannelNotFound(w, log)
+			return
+		}
+		if ch.Ended() {
+			// A channel whose run loop has ended answers the same: it stays
+			// in the map until its last client leaves, but it has no manager
+			// to switch, and Advance would refuse. Checked before building
+			// a source, which an ended channel would only throw away (and
+			// which, for an unbuildable profile, would answer "Stream switch
+			// failed" instead). One that ends after this check -- an Advance
+			// queued on switchMu behind a failover that finds nothing is the
+			// usual way -- is caught after Advance, with the same span,
+			// record and answer (refuseEnded).
+			refuseEnded(r, w, log, ch, id)
 			return
 		}
 
@@ -324,7 +333,7 @@ func AdvanceHandler(deps ControlDeps) http.HandlerFunc {
 		}
 		span.End()
 		if ended {
-			log.Info("the operator switch was refused: the channel ended", "channel", id)
+			logEndedRefusal(log, id)
 			writeChannelNotFound(w, log)
 			return
 		}
@@ -344,6 +353,27 @@ func AdvanceHandler(deps ControlDeps) http.HandlerFunc {
 			MetadataUpdated: &updated,
 		})
 	}
+}
+
+// refuseEnded answers an advance for a channel already ended when the
+// request arrives exactly as AdvanceHandler answers one that ends while its
+// Advance waits: a relay.stream_switch span ending refused, the same Info
+// record, and the not-found answer. No source is built and Advance is not
+// called.
+func refuseEnded(r *http.Request, w http.ResponseWriter, log *slog.Logger, ch *channel.Channel, id string) {
+	_, span := telemetry.StartStreamSwitch(r.Context(), ch.TuneRef())
+	if ch.PK() > 0 {
+		span.SetChannelID(ch.PK())
+	}
+	span.SetOutcome(telemetry.OutcomeRefused)
+	span.End()
+	logEndedRefusal(log, id)
+	writeChannelNotFound(w, log)
+}
+
+// logEndedRefusal is the one record both refusal paths log.
+func logEndedRefusal(log *slog.Logger, id string) {
+	log.Info("the operator switch was refused: the channel ended", "channel", id)
 }
 
 // writeChannelNotFound is change_stream_url's not-found answer

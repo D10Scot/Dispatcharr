@@ -326,16 +326,14 @@ func (endedChannelSource) Run(context.Context, io.Writer) error {
 	return errors.New("upstream reset")
 }
 
-// An advance for a channel whose run loop has ended answers as an unknown
-// channel does. The ended channel stays in the registry while a client is
-// still attached, but nothing is left to run a switch; the relay answered
-// success, and Advance parked a source nothing would adopt. The channel
-// carries the package's own resolver, so the request reaches Advance as a
-// tuned channel's does.
-func TestAnAdvanceForAnEndedChannelAnswersChannelNotFound(t *testing.T) {
-	t.Parallel()
-	r := fanRig(t, relaytest.Config{}, nil)
-	ch, release, err := r.Manager.Attach("c-ended", &channel.Client{ID: "client-a", UserID: "0", OutputFormat: "mpegts"}, func() (channel.Started, error) {
+// attachEndedChannel attaches a client to a channel id whose only source
+// fails every attempt and which has no alternate, so its run loop ends; it
+// carries the package's own resolver, so an advance reaches the handler's
+// builder and Advance as a tuned channel's does. The caller waits for it to
+// end.
+func attachEndedChannel(t *testing.T, r *rig, id string) *channel.Channel {
+	t.Helper()
+	ch, release, err := r.Manager.Attach(id, &channel.Client{ID: "client-a", UserID: "0", OutputFormat: "mpegts"}, func() (channel.Started, error) {
 		return channel.Started{
 			Source: endedChannelSource{},
 			Tuning: channel.Tuning{
@@ -348,7 +346,7 @@ func TestAnAdvanceForAnEndedChannelAnswersChannelNotFound(t *testing.T) {
 			Info: channel.SourceInfo{URL: "http://provider.invalid/primary.ts", StreamID: 1, M3UProfileID: 1},
 			Resolver: &resolver{
 				control: &control.Client{Secret: testSecret, BaseURL: r.Control.URL(), HTTP: control.NewHTTPClient()},
-				id:      "c-ended",
+				id:      id,
 				build:   sourceBuilder{kind: control.KindProxy},
 				log:     slog.Default(),
 			},
@@ -358,6 +356,19 @@ func TestAnAdvanceForAnEndedChannelAnswersChannelNotFound(t *testing.T) {
 		t.Fatalf("Attach: %v", err)
 	}
 	t.Cleanup(release)
+	return ch
+}
+
+// An advance for a channel whose run loop has ended answers as an unknown
+// channel does. The ended channel stays in the registry while a client is
+// still attached, but nothing is left to run a switch; the relay answered
+// success, and Advance parked a source nothing would adopt. The channel
+// carries the package's own resolver, so the request reaches Advance as a
+// tuned channel's does.
+func TestAnAdvanceForAnEndedChannelAnswersChannelNotFound(t *testing.T) {
+	t.Parallel()
+	r := fanRig(t, relaytest.Config{}, nil)
+	ch := attachEndedChannel(t, r, "c-ended")
 	waitFor(t, "the channel to end in error", 10*time.Second, func() bool { return ch.State() == channel.StateError })
 
 	status, raw := r.internalCall(t, http.MethodPost,
