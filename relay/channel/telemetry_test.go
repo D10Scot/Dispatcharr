@@ -167,6 +167,16 @@ func TestEveryFailoverOutcomeIsCounted(t *testing.T) {
 			defer release()
 			if tc.outcome == "switched" {
 				waitFor(t, "the switch to stream 7", 10*time.Second, func() bool { return ch.Source().StreamID == 7 })
+				// The switch is applied before span.End and the M4 add
+				// (failover.go), so StreamID == 7 does not imply M4 moved.
+				waitFor(t, "M4 to count the switch", 10*time.Second, func() bool {
+					for _, p := range rec.Points("mino_relay_failovers") {
+						if p.Attrs["outcome"] == "switched" {
+							return true
+						}
+					}
+					return false
+				})
 			} else {
 				<-ch.Done()
 			}

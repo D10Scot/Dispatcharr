@@ -292,6 +292,12 @@ func TestAnFMP4ClientOnAnOutputProfileRunsTheTranscodeAndTheRemuxChained(t *test
 	if len(keys) != 2 || !keys["mpegts:p3"] || !keys["fmp4:p3"] {
 		t.Fatalf("the channel's output registry holds %v, want exactly mpegts:p3 and fmp4:p3", ch.OutputFormats())
 	}
+	// The spawn log is appended by the CHILD, after exec and its own start-up,
+	// so it can trail the fMP4 bytes the (input-ignoring) stand-in remux has
+	// already served. Wait, with a deadline, for the lines the relay's
+	// spawns imply; the count is still asserted to be exactly 1 afterwards.
+	waitFor(t, "the Output Profile transcode to log its spawn", 15*time.Second, func() bool { return relaytest.SpawnCount(transcodeLog) >= 1 })
+	waitFor(t, "the remux to log its spawn", 15*time.Second, func() bool { return relaytest.SpawnCount(remuxLog) >= 1 })
 	if got := relaytest.SpawnCount(transcodeLog); got != 1 {
 		t.Fatalf("the relay spawned %d Output Profile transcodes, want 1", got)
 	}
