@@ -724,6 +724,11 @@ func advanceWaitingOnTheChannel() bool {
 // relay.stream_switch outcome (applied, or refused -- never unchanged, the
 // same-URL outcome).
 func TestAnAdvanceQueuedBehindAFailoverThatEndsTheChannelIsNotAnsweredSuccess(t *testing.T) {
+	// One P, so the order is the lock's, not the scheduler's: under -race
+	// with several CPUs the queued Advance usually wins switchMu after the
+	// hold is released, and the handler's second Ended() read (the refusal
+	// branch this test exists for) ran in only about one run in six.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	rec := telemetrytest.Install(t)
 	r := fanRig(t, relaytest.Config{Status: 404}, map[string]any{"MAX_RETRIES": 1})
 	operator := relaytest.NewUpstream(relaytest.Config{Payload: relaytest.SyntheticTS(rigAssetPackets, 0x100)})
