@@ -1006,13 +1006,23 @@ func TestTheFailureCounterIsNotRacedByAnAdvanceAroundAnAttemptsEnd(t *testing.T)
 		m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
 		old := newEndableTranscode("http://provider.invalid/primary.ts")
 		ch, release := attachWith(t, m, "failure-counter-race", old, testTuning(), &fakeResolver{})
-		old.awaitRun(t)
+		var attempt context.Context
+		select {
+		case attempt = <-old.started:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("iteration %d: the old source never ran", i)
+		}
 		operator := newHeldTranscode(nil)
 		go func(delay time.Duration) {
 			time.Sleep(delay)
 			ch.Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false)
 		}(time.Duration(i%40) * time.Microsecond)
-		old.end <- errors.New("upstream reset")
+		// The Advance may land first and cancel the old attempt, which then
+		// returns on its own and never reads end.
+		select {
+		case old.end <- errors.New("upstream reset"):
+		case <-attempt.Done():
+		}
 		select {
 		case <-operator.started:
 		case <-time.After(5 * time.Second):
