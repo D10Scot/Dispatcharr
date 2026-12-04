@@ -172,6 +172,9 @@ func TestTheTuneSpanEndsAtTheFirstByteWhileTheViewerStaysConnected(t *testing.T)
 		t.Errorf("relay.tune = %v, want streaming 200", span.Attrs)
 	}
 	packetRun(t, "the viewer, still reading", response.Body, 200)
+	// M3 is added after the write returns (and after FirstByte ended the span
+	// waited on above), so the bytes read do not imply it moved: wait.
+	waitFor(t, "M3 to count the bytes read", 15*time.Second, func() bool { return m3(rec) >= 201*buffer.TSPacketSize })
 	if got := m3(rec); got < 201*buffer.TSPacketSize {
 		t.Errorf("M3 = %v after %d bytes read, want at least that", got, 201*buffer.TSPacketSize)
 	}
@@ -453,8 +456,10 @@ func TestEachTuneOutcomeAndItsStatus(t *testing.T) {
 					t.Errorf("M3 counted %v error-body bytes, want 0", got)
 				}
 			} else {
-				// M3 is added after the response write returns, so the client
-				// can have read the bytes before the counter moves: wait for it.
+				// In FirstWriteWriter.Write, FirstByte() (which ends the span
+				// tuneSpan waited on) runs before clientSentWith adds M3
+				// (telemetry/spans.go:330, :333), so the ended span does not
+				// imply M3 moved: wait for it.
 				waitFor(t, "M3 to count the media served", 15*time.Second, func() bool { return m3(rec) > 0 })
 			}
 			noUUIDAnywhere(t, rec)
