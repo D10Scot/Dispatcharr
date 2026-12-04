@@ -394,10 +394,18 @@ func (r *stderrReader) progress(line string) {
 		// the top of this method ran in an earlier critical section, so a
 		// switch can land between it and here; failoverFromBuffering
 		// re-checks this child's generation under switchMu and refuses,
-		// asking nothing, when the channel has moved on.
+		// asking nothing, when the channel has moved on. This reader then
+		// returns quietly: no failure is logged and the detector is not
+		// deferred, because nothing failed -- its child is being replaced.
 		bufferingFor := r.detector.BufferingFor()
 		s.log().Error("buffering timeout reached", "channel", s.channelID(), "speed", *p.Speed, "buffering_for", bufferingFor.Round(100*time.Millisecond), "timeout", r.detector.Timeout)
-		if s.channel != nil && s.channel.failoverFromBuffering(s.gen, bufferingFor) {
+		result := bufferingFailed
+		if s.channel != nil {
+			result = s.channel.failoverFromBuffering(s.gen, bufferingFor)
+		}
+		switch result {
+		case bufferingSuperseded:
+		case bufferingSwitched:
 			s.log().Info("switched to the next stream after a buffering timeout", "channel", s.channelID())
 			// :1185-1186, the successful-switch branch: buffering cleared
 			// and the clock forgotten. The process this reader belongs to
@@ -407,7 +415,7 @@ func (r *stderrReader) progress(line string) {
 			// every record this reader sees from now on. Neither stands in
 			// for the other.
 			r.detector.Reset()
-		} else {
+		case bufferingFailed:
 			s.log().Error("failed to switch to the next stream after a buffering timeout", "channel", s.channelID(), "retry_in", r.detector.Timeout)
 			r.detector.Defer()
 		}

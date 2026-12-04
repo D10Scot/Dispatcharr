@@ -349,14 +349,20 @@ func (c *Channel) applySwitch(resolved Resolved) {
 // a stale reader does not log a spent budget against the operator's stream
 // either. The run loop's two failovers carry no reader generation and go
 // through failover() unchanged.
-func (c *Channel) failoverFromBuffering(gen uint64, bufferingFor time.Duration) bool {
+//
+// The result is three-valued because the reader acts on three outcomes:
+// switched (reset its detector), failed (log the failure and defer the
+// next ask by one buffering_timeout) and superseded (return quietly: the
+// channel has moved on, this reader's child is being replaced, and an
+// Error saying the switch failed would be false in the operator's log).
+func (c *Channel) failoverFromBuffering(gen uint64, bufferingFor time.Duration) bufferingFailover {
 	ctx := c.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	resolved, ok := c.bufferingSwitch(ctx, gen)
-	if !ok {
-		return false
+	resolved, result := c.bufferingSwitch(ctx, gen)
+	if result != bufferingSwitched {
+		return result
 	}
 	c.countSwitch()
 	c.mu.Lock()
@@ -374,15 +380,29 @@ func (c *Channel) failoverFromBuffering(gen uint64, bufferingFor time.Duration) 
 	if cancel != nil {
 		cancel()
 	}
-	return true
+	return bufferingSwitched
 }
+
+// bufferingFailover is failoverFromBuffering's result.
+type bufferingFailover int
+
+const (
+	// bufferingSwitched: the channel switched and parked the new source.
+	bufferingSwitched bufferingFailover = iota
+	// bufferingFailed: no switch (no alternate, an unresolved failover, a
+	// spent budget); the reader defers its next ask.
+	bufferingFailed
+	// bufferingSuperseded: the reader's generation is no longer current;
+	// nothing was asked and nothing changed.
+	bufferingSuperseded
+)
 
 // bufferingSwitch is failoverFromBuffering's switch: the generation gate,
 // the budget and the failover, all under one hold of switchMu (lock order
 // switchMu then mu, as everywhere). Only the switch is serialised here; the
 // park, the clear, the event and the cancel run after switchMu is released,
 // as they did when this was a bare failover() call.
-func (c *Channel) bufferingSwitch(ctx context.Context, gen uint64) (Resolved, bool) {
+func (c *Channel) bufferingSwitch(ctx context.Context, gen uint64) (Resolved, bufferingFailover) {
 	c.switchMu.Lock()
 	defer c.switchMu.Unlock()
 	c.mu.RLock()
@@ -391,14 +411,18 @@ func (c *Channel) bufferingSwitch(ctx context.Context, gen uint64) (Resolved, bo
 	if gen != current {
 		c.log.Info("buffering timeout from a superseded child; the channel has switched since",
 			"channel", c.id, "generation", gen)
-		return Resolved{}, false
+		return Resolved{}, bufferingSuperseded
 	}
 	if used := c.switchCount(); used >= c.tuning.MaxStreamSwitches {
 		c.log.Warn("buffering timeout with the stream switch budget spent; staying on the current stream",
 			"channel", c.id, "switches", used, "max", c.tuning.MaxStreamSwitches)
-		return Resolved{}, false
+		return Resolved{}, bufferingFailed
 	}
-	return c.failoverSwitchLocked(ctx, "buffering_timeout")
+	resolved, ok := c.failoverSwitchLocked(ctx, "buffering_timeout")
+	if !ok {
+		return Resolved{}, bufferingFailed
+	}
+	return resolved, bufferingSwitched
 }
 
 func truncate(s string, n int) string {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -303,7 +304,8 @@ func TestAnOperatorAdvanceLeavesBufferingBeforeTheSupersededAttemptReturns(t *te
 func TestASupersededChildsTimeoutThatPassedTheGateCannotFailTheOperatorsChoiceOver(t *testing.T) {
 	t.Parallel()
 	events := &eventLog{}
-	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Events: events})
+	logs := &captureLog{}
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Events: events, Log: logs.logger()})
 	t.Cleanup(m.StopAll)
 	resolver := &fakeResolver{answers: []Resolved{{
 		Source: flowingSource{},
@@ -355,5 +357,8 @@ func TestASupersededChildsTimeoutThatPassedTheGateCannotFailTheOperatorsChoiceOv
 	}
 	if switchesAfter != switchesBefore {
 		t.Errorf("the switch budget moved from %d to %d, want unchanged: the superseded child's timeout spent a switch", switchesBefore, switchesAfter)
+	}
+	if got := logs.String(); strings.Contains(got, "failed to switch to the next stream after a buffering timeout") {
+		t.Errorf("the superseded child's reader logged a failed switch after the operator's switch succeeded: a refusal for a stale generation is not a failure, and the reader must return quietly:\n%s", got)
 	}
 }
