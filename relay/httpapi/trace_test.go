@@ -452,8 +452,10 @@ func TestEachTuneOutcomeAndItsStatus(t *testing.T) {
 				if got := m3(rec); got != 0 {
 					t.Errorf("M3 counted %v error-body bytes, want 0", got)
 				}
-			} else if m3(rec) == 0 {
-				t.Error("M3 = 0 after media was served")
+			} else {
+				// M3 is added after the response write returns, so the client
+				// can have read the bytes before the counter moves: wait for it.
+				waitFor(t, "M3 to count the media served", 15*time.Second, func() bool { return m3(rec) > 0 })
 			}
 			noUUIDAnywhere(t, rec)
 		})
@@ -658,6 +660,9 @@ func TestAFailoverIsARootLinkedToTheTune(t *testing.T) {
 	if !child {
 		t.Error("no relay.next_source is relay.failover's child")
 	}
+	// M4 is counted after the span ends (channel/failover.go), so the ended
+	// span does not imply the counter has moved: wait for the point.
+	waitFor(t, "M4 to count the failover", 15*time.Second, func() bool { return len(rec.Points("mino_relay_failovers")) > 0 })
 	points := rec.Points("mino_relay_failovers")
 	if len(points) != 1 || points[0].Attrs["channel_id"] != "42" || points[0].Attrs["outcome"] != "switched" || points[0].Attrs["trigger"] != "health_monitor" {
 		t.Errorf("M4 = %+v", points)
