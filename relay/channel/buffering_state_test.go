@@ -1118,3 +1118,64 @@ func TestAStalledSourceAdoptedOverAHealthReconnectIsStillActedOnByTheMonitor(t *
 		t.Fatalf("the operator's source stalled after a stable run and the health monitor did not act on it in 5 s (needs_reconnect=%v, healthy=%v, stream=%d): a needs_reconnect raised against the replaced source survived the adoption and shut the monitor's guard", ch.flagSet(&ch.needsReconnect), ch.Healthy(), ch.Source().StreamID)
 	}
 }
+
+// scriptedSource runs one scripted behaviour per attempt: "fail" returns an
+// error at once, "deadair" writes a few packets and goes silent until
+// cancelled, "hold" signals held and waits until cancelled. Every attempt
+// is reported on attempts, in order.
+type scriptedSource struct {
+	script   []string
+	n        *atomic.Int32
+	attempts chan string
+}
+
+func (s scriptedSource) Run(ctx context.Context, sink io.Writer) error {
+	i := int(s.n.Add(1)) - 1
+	step := "hold"
+	if i < len(s.script) {
+		step = s.script[i]
+	}
+	s.attempts <- step
+	switch step {
+	case "fail":
+		return errors.New("upstream reset")
+	case "deadair":
+		return deadAirSource{packets: 8, lastWrite: &timeCell{}}.Run(ctx, sink)
+	default:
+		<-ctx.Done()
+		return ctx.Err()
+	}
+}
+
+// A HEALTH-MONITOR SWITCH THAT FINDS NO ALTERNATE RETRIES THE SAME SOURCE
+// WITH A CLEAR FAILURE HISTORY. "Continue with normal flow" (:428-438): the
+// health_monitor failover found nothing, so the loop retries the current
+// URL, and the failures the source had before the stall are cleared
+// (clearFailures). With MAX_RETRIES 2 and one failure before the stall, a
+// failure after it would otherwise exhaust the source at once and ask
+// next-source a second time for max_retries_exceeded.
+func TestAHealthMonitorSwitchWithNoAlternateRetriesWithAClearFailureHistory(t *testing.T) {
+	t.Parallel()
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
+	t.Cleanup(m.StopAll)
+	resolver := &fakeResolver{}
+	source := scriptedSource{script: []string{"fail", "deadair", "fail", "hold"}, n: &atomic.Int32{}, attempts: make(chan string, 8)}
+	tuning := deadAirTuning()
+	tuning.MaxRetries = 2
+	ch, release := attachWith(t, m, "health-no-alternate", source, tuning, resolver)
+	t.Cleanup(release)
+
+	for _, want := range []string{"fail", "deadair", "fail", "hold"} {
+		select {
+		case got := <-source.attempts:
+			if got != want {
+				t.Fatalf("attempt ran %q, want %q", got, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the %q attempt never ran (next-source asked %d times, state %s): a failure before the health monitor's stall was still counted after its failover found no alternate, so the failure after it exhausted the source", want, len(resolver.requests()), ch.State())
+		}
+	}
+	if n := len(resolver.requests()); n != 1 {
+		t.Errorf("next-source was asked %d times, want 1 (the health_monitor failover only)", n)
+	}
+}
