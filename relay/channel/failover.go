@@ -160,7 +160,12 @@ type failureCounter struct {
 }
 
 func (f *failureCounter) record() int {
-	now := f.now()
+	return f.recordAt(f.now())
+}
+
+// recordAt is record at a time the caller read, so the clock is not called
+// under the channel's mu (recordFailure).
+func (f *failureCounter) recordAt(now time.Time) int {
 	if !f.last.IsZero() && now.Sub(f.last) > f.window {
 		f.count = 0
 	}
