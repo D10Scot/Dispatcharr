@@ -789,7 +789,12 @@ func TestAdoptingAParkedSourceClearsAFailureCountedBetweenTheSwitchAndThePark(t 
 	clock := func() time.Time {
 		if armed.Load() && inFailureRecord() && armed.CompareAndSwap(true, false) {
 			close(inRecord)
-			<-cleared
+			select {
+			case <-cleared:
+			case <-time.After(10 * time.Second):
+				// On the run goroutine, so Error rather than Fatal.
+				t.Error("the Advance's switch never raised stream_switch: the seam between the switch's clear and its park is gone, and the run loop was released without it")
+			}
 		}
 		return time.Now()
 	}
@@ -812,7 +817,11 @@ func TestAdoptingAParkedSourceClearsAFailureCountedBetweenTheSwitchAndThePark(t 
 	old.awaitRun(t)
 	armed.Store(true)
 	old.end <- errors.New("upstream reset")
-	<-inRecord
+	select {
+	case <-inRecord:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the run loop never read its clock while recording the old source's failure: inFailureRecord no longer matches the record's frame (recordFailure), so the seam this test holds is gone")
+	}
 
 	operator := newHeldTranscode(nil)
 	if !ch.Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false) {
