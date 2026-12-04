@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -700,4 +701,159 @@ func TestTheGaugesAndTheScrapeNameTheChannelByNumericID(t *testing.T) {
 		t.Errorf("LEAK: /metrics carries the channel UUID:\n%s", body)
 	}
 	noUUIDAnywhere(t, rec)
+}
+
+// advanceWaitingOnTheChannel reports whether a goroutine is inside
+// channel.(*Channel).Advance: with the run loop's failover holding switchMu,
+// one there is waiting on it.
+func advanceWaitingOnTheChannel() bool {
+	buf := make([]byte, 1<<20)
+	return strings.Contains(string(buf[:runtime.Stack(buf, true)]), "channel.(*Channel).Advance(")
+}
+
+// AN ADVANCE QUEUED BEHIND A FAILOVER THAT ENDS THE CHANNEL IS NEVER
+// ANSWERED AS A SUCCESS THAT DID NOT HAPPEN. The channel's only source fails,
+// and its max_retries_exceeded failover is held inside next-source; the
+// operator's advance arrives meanwhile and waits on switchMu. The failover
+// then finds no alternate. Whichever takes switchMu first, the answer is
+// either a success with the operator's source actually contacted, or
+// "Channel not found": the relay used to answer success for an Advance the
+// ended channel refused (or, before that, parked and never ran).
+//
+// Not parallel: it installs the telemetry recorder, to read the answer's
+// relay.stream_switch outcome (applied, or refused -- never unchanged, the
+// same-URL outcome).
+func TestAnAdvanceQueuedBehindAFailoverThatEndsTheChannelIsNotAnsweredSuccess(t *testing.T) {
+	// One P, so the order is the lock's, not the scheduler's: under -race
+	// with several CPUs the queued Advance usually wins switchMu after the
+	// hold is released, and the handler's second Ended() read (the refusal
+	// branch this test exists for) ran in only about one run in six.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	rec := telemetrytest.Install(t)
+	r := fanRig(t, relaytest.Config{Status: 404}, map[string]any{"MAX_RETRIES": 1})
+	operator := relaytest.NewUpstream(relaytest.Config{Payload: relaytest.SyntheticTS(rigAssetPackets, 0x100)})
+	t.Cleanup(operator.Close)
+	held, open := r.Control.HoldFailovers()
+	t.Cleanup(open)
+
+	response := r.tuneAs(t, "c-queued", "client-a")
+	defer func() { _ = response.Body.Close() }()
+	select {
+	case <-held:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the channel's failover never reached next-source")
+	}
+
+	type answer struct {
+		status int
+		raw    []byte
+		err    error
+	}
+	answered := make(chan answer, 1)
+	path := "/proxy/relay/channels/c-queued/advance"
+	payload := advanceBody(t, operator.URL(), 2, false)
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, r.Relay.URL+path, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("building the advance request: %v", err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(control.HeaderInternal, control.InternalPrincipalToken(testSecret))
+	request.Header.Set(control.HeaderInternalRequest, control.InternalRequestHeader(testSecret, http.MethodPost, path, payload, time.Now().Unix()))
+	go func() {
+		response, err := r.Relay.Client().Do(request)
+		if err != nil {
+			answered <- answer{err: err}
+			return
+		}
+		defer func() { _ = response.Body.Close() }()
+		raw, err := io.ReadAll(response.Body)
+		answered <- answer{status: response.StatusCode, raw: raw, err: err}
+	}()
+	waitFor(t, "the advance to wait on the channel's switchMu", 10*time.Second, advanceWaitingOnTheChannel)
+	open()
+
+	var got answer
+	select {
+	case got = <-answered:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the advance never answered")
+	}
+	if got.err != nil {
+		t.Fatalf("the advance request failed: %v", got.err)
+	}
+	if got.status != http.StatusOK {
+		t.Fatalf("the advance answered %d: %s", got.status, got.raw)
+	}
+	body := decodeObject(t, got.raw)
+	if body["status"] == "success" {
+		if body["success"] != true {
+			t.Fatalf("the advance answered %s", got.raw)
+		}
+		waitFor(t, "the operator's source to be contacted: the advance answered success, so its switch must run, and an Advance the ending channel refused (or parked and never ran) was answered success", 10*time.Second, func() bool { return operator.Requests() >= 1 })
+		assertSwitchOutcome(t, rec, telemetry.OutcomeApplied)
+		return
+	}
+	if body["status"] != "error" || body["message"] != "Channel not found" {
+		t.Fatalf("the advance answered %s, want success with the operator's source run, or Channel not found", got.raw)
+	}
+	if n := operator.Requests(); n != 0 {
+		t.Errorf("the operator's source was contacted %d times after a refusal", n)
+	}
+	assertSwitchOutcome(t, rec, telemetry.OutcomeRefused)
+}
+
+// assertSwitchOutcome checks the one relay.stream_switch span's outcome.
+func assertSwitchOutcome(t *testing.T, rec *telemetrytest.Recorder, want string) {
+	t.Helper()
+	got := spansNamed(rec, telemetry.SpanStreamSwitch)
+	if len(got) != 1 || !got[0].Ended {
+		t.Fatalf("relay.stream_switch spans = %+v, want one ended", got)
+	}
+	if got[0].Attrs["mino.outcome"] != want {
+		t.Errorf("relay.stream_switch outcome = %v, want %s: a refusal for an ended channel is not an unchanged URL", got[0].Attrs["mino.outcome"], want)
+	}
+}
+
+// AN ADVANCE FOR A CHANNEL ALREADY ENDED IS REFUSED BEFORE ANY SOURCE IS
+// BUILT, WITH THE SAME SPAN, RECORD AND ANSWER AS ONE THAT ENDS WHILE ITS
+// ADVANCE WAITS. The handler's pre-Advance Ended() check answers "Channel
+// not found" and ends a relay.stream_switch span refused. The first request
+// names an HLS URL with no ffmpeg_stream_profile, which the Proxy builder
+// cannot build: had the handler gone on to build a source (and, after it,
+// call Advance), it would answer "Stream switch failed" and start no span.
+// The second names a buildable URL, and is refused the same way.
+//
+// Not parallel: it installs the telemetry recorder.
+func TestAnAdvanceForAChannelAlreadyEndedIsRefusedBeforeASourceIsBuilt(t *testing.T) {
+	rec := telemetrytest.Install(t)
+	r := fanRig(t, relaytest.Config{}, nil)
+	operator := relaytest.NewUpstream(relaytest.Config{Payload: relaytest.SyntheticTS(rigAssetPackets, 0x100)})
+	t.Cleanup(operator.Close)
+	ch := attachEndedChannel(t, r, "c-already-ended")
+	waitFor(t, "the channel to end", 10*time.Second, ch.Ended)
+
+	path := "/proxy/relay/channels/c-already-ended/advance"
+	for i, url := range []string{"http://provider.invalid/live.m3u8", operator.URL()} {
+		status, raw := r.internalCall(t, http.MethodPost, path, advanceBody(t, url, 2, false))
+		if status != http.StatusOK {
+			t.Fatalf("advance %d answered %d: %s", i+1, status, raw)
+		}
+		body := decodeObject(t, raw)
+		if body["status"] != "error" || body["message"] != "Channel not found" {
+			t.Fatalf("advance %d (%s) answered %s, want Channel not found: the handler built a source for a channel already ended instead of refusing it first", i+1, url, raw)
+		}
+		got := spansNamed(rec, telemetry.SpanStreamSwitch)
+		if len(got) != i+1 || !got[i].Ended {
+			t.Fatalf("after advance %d, relay.stream_switch spans = %+v, want %d ended: the pre-Advance refusal recorded no span", i+1, got, i+1)
+		}
+		if got[i].Attrs["mino.outcome"] != telemetry.OutcomeRefused {
+			t.Errorf("advance %d: relay.stream_switch outcome = %v, want %s", i+1, got[i].Attrs["mino.outcome"], telemetry.OutcomeRefused)
+		}
+	}
+	if n := operator.Requests(); n != 0 {
+		t.Errorf("the operator's upstream was contacted %d times for a channel already ended", n)
+	}
+	if got := ch.Source().StreamID; got != 1 {
+		t.Errorf("the ended channel's metadata names stream %d, want 1", got)
+	}
 }

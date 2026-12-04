@@ -647,7 +647,11 @@ func TestMaxStreamSwitchesBoundsAMainLoopSwitch(t *testing.T) {
 	tuning.MaxStreamSwitches = 0
 	ch, release := attachWith(t, m, "bound", failingSource{runs: &int32Counter{}}, tuning, resolver)
 	defer release()
-	<-ch.Done()
+	select {
+	case <-ch.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the channel never ended within 10s (state %q, resolver asked %d times, alternate runs %d): the bound of zero ends the loop after its first switch", ch.State(), len(resolver.requests()), alternate.get())
+	}
 	if ch.State() != StateError {
 		t.Fatalf("state = %q, want error: the bound of zero ends the loop after its first switch", ch.State())
 	}

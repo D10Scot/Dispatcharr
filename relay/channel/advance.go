@@ -14,7 +14,9 @@ import "sort"
 // and /proxy/ts/next_stream/ does not.
 //
 // The return is update_url's own (input/manager.py:1462-1540): false when
-// the URL is the one already playing, true when the switch was applied. The
+// the URL is the one already playing, true when the switch was applied --
+// and false, too, once the run loop has ended (Ended): a switch accepted
+// then would be parked with nothing left to run it. The
 // caller -- not this method -- is what turns a false into change_stream_url's
 // `success: true`, because that layer treats an unchanged URL as a metadata
 // refresh rather than a failure (channel_service.py:487-490's own comment).
@@ -27,6 +29,14 @@ func (c *Channel) Advance(resolved Resolved, resetTried bool) bool {
 	defer c.switchMu.Unlock()
 
 	c.mu.Lock()
+	if c.switchingEnded {
+		// The run loop has given up (endSwitching): a source parked now
+		// would never run. Refused before anything is touched -- no tried
+		// set reset, no metadata change, no stream_switch.
+		c.mu.Unlock()
+		c.log.Info("the operator switch arrived after the channel ended", "channel", c.id)
+		return false
+	}
 	if resetTried {
 		c.tried = map[int]bool{}
 	}

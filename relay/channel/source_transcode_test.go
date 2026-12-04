@@ -1036,21 +1036,23 @@ func (s heldTranscode) awaitRun(t *testing.T) context.Context {
 // A RUNNING SOURCE THAT HAS NOT BEEN CANCELLED NEVER CARRIES A STALE SOURCE
 // GENERATION. An operator's Advance that lands as an attempt starts -- after
 // the source is attached, before the attempt's cancel is published -- finds
-// nothing to cancel, so the source it superseded runs on (follow-up (c) of
-// the stale-progress fix, unchanged). That source must then still be heard:
-// either the Advance cancelled it, or its progress records are applied. A
-// generation read at attach time, before the Advance moved it, dropped
-// every record of a source left running: stats frozen and buffering
+// nothing to cancel. The source it superseded used to run on (follow-up (c)
+// of the stale-progress fix) and was pinned to be still heard; since the
+// publication checks for a parked source, it never runs at all, and the
+// source that does run is the operator's, under the generation the switch
+// moved to. A generation read at attach time, before the Advance moved it,
+// dropped every record of a source left running: stats frozen and buffering
 // detection off for as long as it lived.
 func TestARunningUncancelledSourceNeverCarriesAStaleSourceGeneration(t *testing.T) {
 	t.Parallel()
 	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
 	t.Cleanup(m.StopAll)
 	var once sync.Once
+	operator := newHeldTranscode(nil)
 	held := newHeldTranscode(func(c *Channel) {
 		once.Do(func() {
 			if !c.Advance(Resolved{
-				Source: flowingSource{},
+				Source: operator,
 				Info:   SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1},
 			}, false) {
 				t.Error("the operator's switch was refused")
@@ -1060,16 +1062,26 @@ func TestARunningUncancelledSourceNeverCarriesAStaleSourceGeneration(t *testing.
 	ch, release := attachWith(t, m, "gen-window", held, transcodeTuning(1.0, time.Second), &fakeResolver{})
 	t.Cleanup(release)
 
-	ctx := held.awaitRun(t)
-	if ctx.Err() != nil {
-		return // cancelled: the invariant's other half
+	var ctx context.Context
+	select {
+	case superseded := <-held.started:
+		if superseded.Err() == nil {
+			t.Fatal("the source the Advance superseded ran un-cancelled: the Advance landed between attach and the cancel's publication, and runAttempt ran the old source rather than seeing the parked one")
+		}
+		ctx = operator.awaitRun(t)
+	case ctx = <-operator.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("neither source ran after the operator's switch")
 	}
-	held.reader().line(staleRecord("0.5x"))
+	if ctx.Err() != nil {
+		t.Fatalf("the operator's source was cancelled at once: %v", ctx.Err())
+	}
+	operator.reader().line(staleRecord("0.5x"))
 	if speed := ch.Stats().FFmpegSpeed; speed == nil || *speed != 0.5 {
-		t.Fatalf("ffmpeg_speed = %v, want 0.5: the source the Advance superseded is still running un-cancelled, but carries a stale source generation and its record was dropped", deref(speed))
+		t.Fatalf("ffmpeg_speed = %v, want 0.5: the operator's running source carries a stale source generation and its record was dropped", deref(speed))
 	}
 	if got := ch.State(); got != StateBuffering {
-		t.Fatalf("state = %s, want buffering: the un-cancelled source's sub-threshold record was not acted on (stale source generation)", got)
+		t.Fatalf("state = %s, want buffering: the operator's running source's sub-threshold record was not acted on (stale source generation)", got)
 	}
 }
 
