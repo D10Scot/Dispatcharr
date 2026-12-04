@@ -990,3 +990,112 @@ func TestAStaleAdvanceSignalDoesNotCutALaterBackoffShort(t *testing.T) {
 		t.Fatalf("the operator's source was retried %v after its backoff began, want at least the %v backoff: a signal left by the earlier Advance, whose park the failure record adopted, cut the wait short", elapsed, wait)
 	}
 }
+
+// THE FAILURE COUNTER IS WRITTEN UNDER mu. An operator's Advance clears the
+// count (applySwitch, under mu) from its own goroutine while the run loop
+// records the attempt's failure; with the record outside mu the two were a
+// data race. This pins recordFailure's lock only, and only under -race: an
+// Advance is fired from a second goroutine 0 to 40 µs after the attempt's
+// end, which draws the race in well under a second when the lock is
+// missing. It can miss the interleaving on a given run but cannot fail
+// falsely. failureCount's lock on the run loop's read of the count is
+// pinned by reading.
+func TestTheFailureCounterIsNotRacedByAnAdvanceAroundAnAttemptsEnd(t *testing.T) {
+	t.Parallel()
+	for i := 0; i < 300; i++ {
+		m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
+		old := newEndableTranscode("http://provider.invalid/primary.ts")
+		ch, release := attachWith(t, m, "failure-counter-race", old, testTuning(), &fakeResolver{})
+		old.awaitRun(t)
+		operator := newHeldTranscode(nil)
+		go func(delay time.Duration) {
+			time.Sleep(delay)
+			ch.Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false)
+		}(time.Duration(i%40) * time.Microsecond)
+		old.end <- errors.New("upstream reset")
+		select {
+		case <-operator.started:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iteration %d: the operator's source never ran (failures=%d)", i, ch.failureCount())
+		}
+		release()
+		m.StopAll()
+	}
+}
+
+// stableThenSilent writes, lets 31 seconds pass on the channel's clock and
+// writes again (so the connection reads as stable, past the monitor's
+// 30-second threshold), lets another 31 pass (past its action cooldown), and
+// then goes silent. Once cancelled it calls onCancel, then closes ended.
+type stableThenSilent struct {
+	payload  []byte
+	offset   *atomic.Int64
+	onCancel func()
+	ended    chan struct{}
+}
+
+func (s stableThenSilent) Run(ctx context.Context, sink io.Writer) error {
+	if _, err := sink.Write(s.payload); err != nil {
+		return err
+	}
+	s.offset.Add(int64(31 * time.Second))
+	if _, err := sink.Write(s.payload); err != nil {
+		return err
+	}
+	s.offset.Add(int64(31 * time.Second))
+	<-ctx.Done()
+	if s.onCancel != nil {
+		s.onCancel()
+	}
+	if s.ended != nil {
+		close(s.ended)
+	}
+	return ctx.Err()
+}
+
+// A STALLED SOURCE ADOPTED OVER A HEALTH RECONNECT IS STILL ACTED ON BY THE
+// HEALTH MONITOR. The monitor raises needs_reconnect on a stable source that
+// stalled and cancels it; an operator's Advance lands before that attempt
+// returns, and the run loop adopts the operator's source after it. The loop
+// clears needs_reconnect only on the pass that falls through to the failure
+// accounting, which the adoption skips, so the flag stayed set against the
+// operator's source and shut the monitor's own `if not needs_reconnect`
+// guard: when that source stalled after a stable run in its turn, nothing
+// ever cancelled it. Adoption clears the flag with the rest of what belonged
+// to the replaced source.
+func TestAStalledSourceAdoptedOverAHealthReconnectIsStillActedOnByTheMonitor(t *testing.T) {
+	t.Parallel()
+	_, payload := assetFile(t, 8)
+	var offset atomic.Int64
+	clock := func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Now: clock})
+	t.Cleanup(m.StopAll)
+	var chp atomic.Pointer[Channel]
+	operatorEnded := make(chan struct{})
+	operator := stableThenSilent{payload: payload, offset: &offset, ended: operatorEnded}
+	flagAtAdvance := make(chan bool, 1)
+	first := stableThenSilent{payload: payload, offset: &offset, onCancel: func() {
+		c := chp.Load()
+		flagAtAdvance <- c.flagSet(&c.needsReconnect)
+		if !c.Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false) {
+			t.Error("the operator's switch was refused")
+		}
+	}}
+	ch, release := attachWith(t, m, "stale-needs-reconnect", first, deadAirTuning(), &fakeResolver{})
+	t.Cleanup(release)
+	chp.Store(ch)
+
+	select {
+	case set := <-flagAtAdvance:
+		if !set {
+			t.Fatal("the monitor cancelled the first source without raising needs_reconnect: the stable-run reconnect this test needs did not happen")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the monitor never cancelled the first source")
+	}
+	select {
+	case <-operatorEnded:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the operator's source stalled after a stable run and the health monitor did not act on it in 5 s (needs_reconnect=%v, healthy=%v, stream=%d): a needs_reconnect raised against the replaced source survived the adoption and shut the monitor's guard", ch.flagSet(&ch.needsReconnect), ch.Healthy(), ch.Source().StreamID)
+	}
+}

@@ -808,9 +808,11 @@ func (c *Channel) resetSwitches() {
 // critical section: the failure history (a failure the old source's last
 // attempt recorded after the switch cleared it must not be charged to the
 // new one -- at the count's bound it left the inner loop unable to start
-// and the outer loop spinning) and a health-monitor switch request raised
-// against the old source (which would otherwise fail over on top of the
-// adopted choice). Every adoption site goes through here: the inner loop's
+// and the outer loop spinning) and the health monitor's switch and
+// reconnect requests raised against the old source (a switch request would
+// fail over on top of the adopted choice; a reconnect request, which the
+// loop clears only on a pass the adoption skips, would shut the monitor's
+// own guard against the adopted source). Every adoption site goes through here: the inner loop's
 // two checks and failover()'s parked branch.
 func (c *Channel) takePending() *Resolved {
 	c.mu.Lock()
@@ -824,6 +826,7 @@ func (c *Channel) takePendingLocked() *Resolved {
 		c.pending = nil
 		c.failures.clear()
 		c.needsSwitch = false
+		c.needsReconnect = false
 	}
 	return resolved
 }
