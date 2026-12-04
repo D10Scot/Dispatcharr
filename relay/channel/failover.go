@@ -193,10 +193,25 @@ func (f *failureCounter) clear() {
 // linked to the tune that published the channel, the resolver's next-source
 // call is its child, and each return ends it and counts once with the
 // outcome that return reports.
-func (c *Channel) failover(ctx context.Context, why string) (Resolved, bool) {
+//
+// A PARKED SOURCE IS ADOPTED INSTEAD. An operator's Advance that landed
+// after the attempt ended and before this call took switchMu has already
+// applied its source and parked it. Failing over on top of it would rename
+// the channel to the failover's stream while the loop's next check adopted
+// the operator's, or, unchecked, would override the operator's choice with
+// a switch decided about the source the operator replaced. Every park is
+// made under switchMu, so the check here is exact: parked reports the
+// adoption, which spends no switch (an operator's Advance is not counted;
+// a buffering switch's park was counted when it was made).
+func (c *Channel) failover(ctx context.Context, why string) (resolved Resolved, parked bool, ok bool) {
 	c.switchMu.Lock()
 	defer c.switchMu.Unlock()
-	return c.failoverSwitchLocked(ctx, why)
+	if pending := c.takePending(); pending != nil {
+		c.log.Info("a switch is parked; adopting it instead of failing over", "channel", c.id, "trigger", why, "stream", pending.Info.StreamID)
+		return *pending, true, true
+	}
+	resolved, ok = c.failoverSwitchLocked(ctx, why)
+	return resolved, false, ok
 }
 
 // failoverSwitchLocked is failover's span, body and count, under switchMu,
@@ -334,7 +349,8 @@ func (c *Channel) applySwitch(resolved Resolved) {
 // still delivering, only slowly. The caller defers (Detector.Defer), so a
 // spent budget is re-checked once per buffering_timeout, locally.
 //
-// The new source is parked for the run loop and the running attempt is
+// The new source is parked for the run loop, under the same hold of
+// switchMu as the switch (bufferingSwitch), and the running attempt is
 // cancelled; Run returns to the loop once this reader has returned, because
 // TranscodeSource.Run waits for its stderr reader before it returns, exactly
 // as Python's update_url kills the process the reader was reading.
@@ -360,15 +376,10 @@ func (c *Channel) failoverFromBuffering(gen uint64, bufferingFor time.Duration) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	resolved, result := c.bufferingSwitch(ctx, gen)
+	cancel, result := c.bufferingSwitch(ctx, gen)
 	if result != bufferingSwitched {
 		return result
 	}
-	c.countSwitch()
-	c.mu.Lock()
-	c.pending = &resolved
-	cancel := c.cancelAttempt
-	c.mu.Unlock()
 	// :1190-1197's hset ACTIVE after the switch, through the guarded
 	// recovery edge -- the one existing writer of StateActive beside
 	// promoteOnFirstChunk, not a third.
@@ -398,11 +409,19 @@ const (
 )
 
 // bufferingSwitch is failoverFromBuffering's switch: the generation gate,
-// the budget and the failover, all under one hold of switchMu (lock order
-// switchMu then mu, as everywhere). Only the switch is serialised here; the
-// park, the clear, the event and the cancel run after switchMu is released,
-// as they did when this was a bare failover() call.
-func (c *Channel) bufferingSwitch(ctx context.Context, gen uint64) (Resolved, bufferingFailover) {
+// the budget, the failover, the count and the park, all under one hold of
+// switchMu (lock order switchMu then mu, as everywhere). It returns the
+// running attempt's cancel, read in the park's critical section; the clear,
+// the event and the cancel run after switchMu is released.
+//
+// THE PARK IS UNDER switchMu, AS ADVANCE'S IS (advance.go). Parked after
+// the release, an operator's Advance could take switchMu in between, apply
+// its own source and park it, and this park would then overwrite it: the
+// run loop adopted the buffering failover's source while the channel's
+// metadata named the operator's, and channel_failover came after the
+// operator's stream_switch. Under the lock, a later Advance's park is the
+// one the loop finds.
+func (c *Channel) bufferingSwitch(ctx context.Context, gen uint64) (context.CancelFunc, bufferingFailover) {
 	c.switchMu.Lock()
 	defer c.switchMu.Unlock()
 	c.mu.RLock()
@@ -411,18 +430,23 @@ func (c *Channel) bufferingSwitch(ctx context.Context, gen uint64) (Resolved, bu
 	if gen != current {
 		c.log.Info("buffering timeout from a superseded child; the channel has switched since",
 			"channel", c.id, "generation", gen)
-		return Resolved{}, bufferingSuperseded
+		return nil, bufferingSuperseded
 	}
 	if used := c.switchCount(); used >= c.tuning.MaxStreamSwitches {
 		c.log.Warn("buffering timeout with the stream switch budget spent; staying on the current stream",
 			"channel", c.id, "switches", used, "max", c.tuning.MaxStreamSwitches)
-		return Resolved{}, bufferingFailed
+		return nil, bufferingFailed
 	}
 	resolved, ok := c.failoverSwitchLocked(ctx, "buffering_timeout")
 	if !ok {
-		return Resolved{}, bufferingFailed
+		return nil, bufferingFailed
 	}
-	return resolved, bufferingSwitched
+	c.countSwitch()
+	c.mu.Lock()
+	c.pending = &resolved
+	cancel := c.cancelAttempt
+	c.mu.Unlock()
+	return cancel, bufferingSwitched
 }
 
 func truncate(s string, n int) string {

@@ -183,7 +183,10 @@ type Channel struct {
 	currentStreamID  int
 	failoverDegraded bool
 	pending          *Resolved
-	failures         failureCounter
+	// advanced is Advance's signal to a retry backoff (backoff), buffered
+	// one deep; nil on a bare test Channel, where sends fall to default.
+	advanced chan struct{}
+	failures failureCounter
 	// switches is stream_switch_attempts: the switches made since the
 	// rotation last reset, bounded by Tuning.MaxStreamSwitches. A channel
 	// field under mu rather than a run-loop local since issue #221's fix,
@@ -589,6 +592,22 @@ func (c *Channel) run(ctx context.Context, first Source) {
 			}
 			c.log.Info("connection attempt", "channel", c.id, "attempt", attempt, "max", c.tuning.MaxRetries)
 
+			if resolved := c.takePending(); resolved != nil {
+				// An operator's Advance that landed with no attempt running
+				// -- in the retry backoff, or between attempts -- applied its
+				// source and parked it with nothing to cancel. Running the
+				// old source here would play it for a whole attempt, under
+				// the new generation and with the channel's metadata naming
+				// the operator's choice; a healthy old source would play
+				// indefinitely. The parked source is adopted instead, as it
+				// is after an attempt. An Advance after this check finds the
+				// attempt's cancel once runAttempt publishes it; the few
+				// statements between the two are the residual window
+				// TestARunningUncancelledSourceNeverCarriesAStaleSourceGeneration
+				// pins.
+				source = resolved.Source
+				break
+			}
 			startedAt := c.now()
 			err := c.runAttempt(ctx, source)
 			if ctx.Err() != nil {
@@ -648,10 +667,7 @@ func (c *Channel) run(ctx context.Context, first Source) {
 			}
 			wait := retryBackoff(failures)
 			c.log.Info("reconnecting after a connection failure", "channel", c.id, "in", wait, "attempt", failures, "max", c.tuning.MaxRetries, "error", redact.Error(err))
-			select {
-			case <-ctx.Done():
-			case <-time.After(wait):
-			}
+			c.backoff(ctx, wait)
 		}
 		if ctx.Err() != nil {
 			break
@@ -659,8 +675,10 @@ func (c *Channel) run(ctx context.Context, first Source) {
 
 		if c.takeFlag(&c.needsSwitch) {
 			// :428-438: the health monitor's switch.
-			if resolved, ok := c.failover(ctx, "health_monitor"); ok {
-				c.countSwitch()
+			if resolved, parked, ok := c.failover(ctx, "health_monitor"); ok {
+				if !parked {
+					c.countSwitch()
+				}
 				source = resolved.Source
 				continue
 			}
@@ -670,8 +688,10 @@ func (c *Channel) run(ctx context.Context, first Source) {
 		}
 		if urlFailed {
 			// :596-611.
-			if resolved, ok := c.failover(ctx, "max_retries_exceeded"); ok {
-				c.countSwitch()
+			if resolved, parked, ok := c.failover(ctx, "max_retries_exceeded"); ok {
+				if !parked {
+					c.countSwitch()
+				}
 				source = resolved.Source
 				continue
 			}
@@ -778,6 +798,36 @@ func (c *Channel) takePending() *Resolved {
 	resolved := c.pending
 	c.pending = nil
 	return resolved
+}
+
+// hasPending reports a parked source without taking it, for backoff.
+func (c *Channel) hasPending() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.pending != nil
+}
+
+// backoff is the retry backoff (:555-563), cut short by an operator's
+// Advance: one that parks a source while no attempt is running has nothing
+// to cancel, so it signals advanced instead, and the loop adopts the parked
+// source at once rather than after the wait. A signal left by an Advance
+// the loop has already adopted is drained first, so it cannot cut a later
+// wait short; a park made before the drain is seen by hasPending.
+func (c *Channel) backoff(ctx context.Context, wait time.Duration) {
+	select {
+	case <-c.advanced:
+	default:
+	}
+	if c.hasPending() {
+		return
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	case <-c.advanced:
+	}
 }
 
 // noteStable is _note_stable_connection (input/manager.py:199-204): the
