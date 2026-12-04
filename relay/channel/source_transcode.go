@@ -369,11 +369,17 @@ func (r *stderrReader) progress(line string) {
 	switch verdict := r.detector.Observe(*p.Speed); verdict {
 	case ffmpeg.Started:
 		// :1213-1226: the flag, the clock, a warning, the channel_buffering
-		// event and the state.
+		// event and the state. The state is written first here, behind the
+		// generation gate and in the same critical section: a switch can land
+		// between reportProgress's gate above and this write, and a record
+		// from the child it superseded must then neither set buffering on the
+		// new source nor raise channel_buffering against it.
+		if s.channel != nil && !s.channel.reportBufferingStarted(s.gen) {
+			return
+		}
 		s.log().Warn("buffering started", "channel", s.channelID(), "speed", *p.Speed, "threshold", r.detector.Threshold)
 		if s.channel != nil {
 			s.channel.emit("channel_buffering", map[string]any{"speed": *p.Speed})
-			s.channel.reportBuffering(true)
 		}
 	case ffmpeg.Continuing:
 		// :1232-1234 re-writes the BUFFERING state on every sample; the
@@ -384,10 +390,22 @@ func (r *stderrReader) progress(line string) {
 		// the channel has parked the new source and cancelled this attempt.
 		// On failure the channel stays buffering and the detector DEFERS:
 		// the next ask is one buffering_timeout away, not one progress
-		// record away as it was in Python (:1210, issue #302).
+		// record away as it was in Python (:1210, issue #302). The gate at
+		// the top of this method ran in an earlier critical section, so a
+		// switch can land between it and here; failoverFromBuffering
+		// re-checks this child's generation under switchMu and refuses,
+		// asking nothing, when the channel has moved on. This reader then
+		// returns quietly: no failure is logged and the detector is not
+		// deferred, because nothing failed -- its child is being replaced.
 		bufferingFor := r.detector.BufferingFor()
 		s.log().Error("buffering timeout reached", "channel", s.channelID(), "speed", *p.Speed, "buffering_for", bufferingFor.Round(100*time.Millisecond), "timeout", r.detector.Timeout)
-		if s.channel != nil && s.channel.failoverFromBuffering(bufferingFor) {
+		result := bufferingFailed
+		if s.channel != nil {
+			result = s.channel.failoverFromBuffering(s.gen, bufferingFor)
+		}
+		switch result {
+		case bufferingSuperseded:
+		case bufferingSwitched:
 			s.log().Info("switched to the next stream after a buffering timeout", "channel", s.channelID())
 			// :1185-1186, the successful-switch branch: buffering cleared
 			// and the clock forgotten. The process this reader belongs to
@@ -397,7 +415,7 @@ func (r *stderrReader) progress(line string) {
 			// every record this reader sees from now on. Neither stands in
 			// for the other.
 			r.detector.Reset()
-		} else {
+		case bufferingFailed:
 			s.log().Error("failed to switch to the next stream after a buffering timeout", "channel", s.channelID(), "retry_in", r.detector.Timeout)
 			r.detector.Defer()
 		}

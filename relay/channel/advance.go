@@ -55,8 +55,11 @@ func (c *Channel) Advance(resolved Resolved, resetTried bool) bool {
 	// A switch leaves buffering, as failoverFromBuffering's does
 	// (:1190-1197's hset ACTIVE): the new source's speed reports Steady,
 	// never Ended, so nothing else would take the state back. Through the
-	// guarded recovery edge, under switchMu and outside mu (reportBuffering
-	// takes mu itself), as failoverFromBuffering does; it raises no event.
+	// guarded recovery edge, which raises no event. Here it runs under
+	// switchMu and outside mu (reportBuffering takes mu itself);
+	// failoverFromBuffering makes the same call after its switch has
+	// released switchMu. The next attempt's start clears it as well
+	// (runAttempt); this one covers the window before that attempt runs.
 	c.reportBuffering(false)
 
 	// The run loop adopts the parked source when the running attempt

@@ -428,6 +428,7 @@
 1	relay/buffer/fanout_test.go
 1	relay/buffer/ring_test.go
 2	relay/channel/boundary_test.go
+2	relay/channel/buffering_state_test.go
 3	relay/channel/channel.go
 1	relay/channel/concurrent_test.go
 2	relay/channel/failover.go
