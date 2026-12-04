@@ -271,8 +271,6 @@ runs=12
 packages=837a5e4fdc67
 package_count=14
 gomod=a10c0ed0e263
-raise_from=691
-raise_listed=14
 # PROVENANCE (Phase 4a-1d, R21/R34/R80 -- measured in CI at 9c5ba13b on
 # migration/phase4-4a1d-automatic-profile, 2026-09-29). `missing` below is the
 # WORST of 12 rounds of go-tests.yml (runs 36576424248 to 36585496303): the gate
@@ -304,3 +302,26 @@ raise_listed=14
 # linked statements (91.00%); a local figure sets nothing, and CI's draw on this
 # branch decides whether R27's raise is needed at all. If a CI draw exceeds 705,
 # the R21/R27 census and a declared raise follow before merge.
+# PROVENANCE (re-measurement, 705 -> 590 -- measured in CI at aece2ca3 on
+# ci/go-coverage-floor-remeasure, 2026-12-04). A `missing` RE-MEASUREMENT, a
+# lowering: the 705 was the cap of the R21/R27 raises (#538, #546, #551) and
+# coverage has since improved. TWELVE counted rounds of go-tests.yml's own
+# Coverage gate (workflow_dispatch, sequential), run id and `this run missing=`
+# in order: 47223468522 590, 47224460800 588, 47225419758 589, 47226196683 588,
+# 47227850670 586, 47228765739 588, 47230588599 586, 47231327411 588,
+# 47232088161 587, 47232820213 586, 47233599753 589, 47234947877 588. Max 590
+# (round 1, held for the 11 rounds after it), min 586, spread 4, over 7,471
+# linked statements (92.10% at the floor). THREE further rounds are not counted:
+# 47227035295, 47229770892 and 47234306151 failed in "Build, vet and test", so
+# the Coverage gate was skipped and no figure exists. Each failed in
+# relay/httpapi on a load-dependent ordering race: TestAnFMP4ClientOnAnOutput
+# ProfileRunsTheTranscodeAndTheRemuxChained (profile_test.go:296, spawned 0
+# transcodes, want 1), TestAFailoverIsARootLinkedToTheTune (trace_test.go:663,
+# M4 empty) and TestEachTuneOutcomeAndItsStatus/media (trace_test.go:456, M3
+# 0). Main moved during the census, to c9cd9df0 (#720) and then 4a8c236d; later
+# single draws on those trees were all <= 590: 587 (#720 head 9e58467f, run
+# 47227904973), 588 (main at c9cd9df0, 47231669807), 588 (#721 029a4a21,
+# 47232909289), 586 (#721 head f888107d, 47235157024). 4a-3's raise_from=691 and
+# raise_listed=14 are removed, as 4a-1d removed 4a-1c's pair: this move raises
+# nothing, and check_floor_raise.sh reads them only on a rise. packages=,
+# package_count= and gomod= are unchanged.
