@@ -57,7 +57,7 @@ func (c *Channel) Advance(resolved Resolved, resetTried bool) bool {
 	// never Ended, so nothing else would take the state back. Through the
 	// guarded recovery edge, which raises no event. Here it runs under
 	// switchMu and outside mu (reportBuffering takes mu itself);
-	// failoverFromBuffering makes the same call after failover() has
+	// failoverFromBuffering makes the same call after its switch has
 	// released switchMu. The next attempt's start clears it as well
 	// (runAttempt); this one covers the window before that attempt runs.
 	c.reportBuffering(false)

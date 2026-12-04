@@ -196,7 +196,14 @@ func (f *failureCounter) clear() {
 func (c *Channel) failover(ctx context.Context, why string) (Resolved, bool) {
 	c.switchMu.Lock()
 	defer c.switchMu.Unlock()
+	return c.failoverSwitchLocked(ctx, why)
+}
 
+// failoverSwitchLocked is failover's span, body and count, under switchMu,
+// which the caller holds: failover() for the run loop's two triggers, and
+// failoverFromBuffering for the stderr reader's, which must re-check its
+// generation in the same critical section before anything here runs.
+func (c *Channel) failoverSwitchLocked(ctx context.Context, why string) (Resolved, bool) {
 	ctx, span := telemetry.StartFailover(ctx, c.tuneRef)
 	if c.pk > 0 {
 		span.SetChannelID(c.pk)
@@ -331,17 +338,23 @@ func (c *Channel) applySwitch(resolved Resolved) {
 // cancelled; Run returns to the loop once this reader has returned, because
 // TranscodeSource.Run waits for its stderr reader before it returns, exactly
 // as Python's update_url kills the process the reader was reading.
-func (c *Channel) failoverFromBuffering(bufferingFor time.Duration) bool {
+//
+// GEN IS THE READER'S SOURCE GENERATION, RE-CHECKED UNDER switchMu. The
+// reader's record passed reportProgress's gate in an earlier critical
+// section, and the detector's verdict came after it; a switch that took
+// switchMu in between (an operator's Advance) has already replaced the
+// source this reader timed out. A mismatch therefore does nothing at all:
+// no next-source call, no switch, no relay.failover span or count, no
+// channel_failover, no budget spent. The check comes before the budget's, so
+// a stale reader does not log a spent budget against the operator's stream
+// either. The run loop's two failovers carry no reader generation and go
+// through failover() unchanged.
+func (c *Channel) failoverFromBuffering(gen uint64, bufferingFor time.Duration) bool {
 	ctx := c.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if used := c.switchCount(); used >= c.tuning.MaxStreamSwitches {
-		c.log.Warn("buffering timeout with the stream switch budget spent; staying on the current stream",
-			"channel", c.id, "switches", used, "max", c.tuning.MaxStreamSwitches)
-		return false
-	}
-	resolved, ok := c.failover(ctx, "buffering_timeout")
+	resolved, ok := c.bufferingSwitch(ctx, gen)
 	if !ok {
 		return false
 	}
@@ -362,6 +375,30 @@ func (c *Channel) failoverFromBuffering(bufferingFor time.Duration) bool {
 		cancel()
 	}
 	return true
+}
+
+// bufferingSwitch is failoverFromBuffering's switch: the generation gate,
+// the budget and the failover, all under one hold of switchMu (lock order
+// switchMu then mu, as everywhere). Only the switch is serialised here; the
+// park, the clear, the event and the cancel run after switchMu is released,
+// as they did when this was a bare failover() call.
+func (c *Channel) bufferingSwitch(ctx context.Context, gen uint64) (Resolved, bool) {
+	c.switchMu.Lock()
+	defer c.switchMu.Unlock()
+	c.mu.RLock()
+	current := c.sourceGen
+	c.mu.RUnlock()
+	if gen != current {
+		c.log.Info("buffering timeout from a superseded child; the channel has switched since",
+			"channel", c.id, "generation", gen)
+		return Resolved{}, false
+	}
+	if used := c.switchCount(); used >= c.tuning.MaxStreamSwitches {
+		c.log.Warn("buffering timeout with the stream switch budget spent; staying on the current stream",
+			"channel", c.id, "switches", used, "max", c.tuning.MaxStreamSwitches)
+		return Resolved{}, false
+	}
+	return c.failoverSwitchLocked(ctx, "buffering_timeout")
 }
 
 func truncate(s string, n int) string {

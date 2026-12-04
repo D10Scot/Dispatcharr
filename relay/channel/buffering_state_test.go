@@ -286,3 +286,74 @@ func TestAnOperatorAdvanceLeavesBufferingBeforeTheSupersededAttemptReturns(t *te
 		t.Fatalf("state = %s, want active", got)
 	}
 }
+
+// A SUPERSEDED CHILD'S TIMEOUT THAT PASSED THE GENERATION GATE MUST NOT FAIL
+// THE OPERATOR'S CHOICE OVER. reportProgress's gate, the detector's verdict
+// and failover()'s switchMu were three separate steps: a sub-threshold record
+// from the old child could pass the gate, an operator's Advance could take
+// switchMu and switch, and the detector's TimedOut would then call
+// failoverFromBuffering, which asked next-source and switched the channel
+// AWAY from the stream the operator had just chosen -- spending a switch
+// and raising channel_failover against a source that never buffered. The
+// interleaving is made deterministic as the test above makes it: the
+// detector reads its clock inside the second record's Observe, after that
+// record passed the gate, so the test's clock performs the Advance there.
+// The first read (the first record's Started) performs nothing, because a
+// switch there would drop the second record at the gate and prove nothing.
+func TestASupersededChildsTimeoutThatPassedTheGateCannotFailTheOperatorsChoiceOver(t *testing.T) {
+	t.Parallel()
+	events := &eventLog{}
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Events: events})
+	t.Cleanup(m.StopAll)
+	resolver := &fakeResolver{answers: []Resolved{{
+		Source: flowingSource{},
+		Info:   SourceInfo{URL: "http://provider.invalid/alternate.ts", StreamID: 3, M3UProfileID: 1},
+	}}}
+	ch, release := attachWith(t, m, "gate-then-switch-timeout", flowingSource{}, transcodeTuning(1.0, time.Second), resolver)
+	t.Cleanup(release)
+	waitFor(t, "the channel to go active", 10*time.Second, func() bool { return ch.State() == StateActive })
+
+	src := &TranscodeSource{Command: "ffmpeg", URL: "http://provider.invalid/primary.ts"}
+	src.attach(ch)
+	src.setGeneration(ch.sourceGenForTest())
+
+	operator := newHeldTranscode(nil)
+	t0 := time.Unix(1_700_000_000, 0)
+	reads := 0
+	clock := func() time.Time {
+		reads++
+		switch reads {
+		case 1:
+			return t0
+		case 2:
+			if !ch.Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false) {
+				t.Error("the operator's switch was refused")
+			}
+			operator.awaitRun(t)
+		}
+		return t0.Add(2 * time.Second)
+	}
+	reader := &stderrReader{source: src, cancel: func() {}, tool: ffmpeg.ToolFFmpeg, toolKnown: true,
+		detector: ffmpeg.Detector{Threshold: 1.0, Timeout: time.Second, Now: clock}}
+
+	reader.line(staleRecord("0.5x")) // Started, at the old child's current generation
+	switchesBefore := ch.switchCount()
+	reader.line(staleRecord("0.6x")) // passes the gate; the Advance lands inside Observe; TimedOut
+	switchesAfter := ch.switchCount()
+
+	if reads < 2 {
+		t.Fatalf("the detector read its clock %d times, want at least 2: the second record never reached Observe, so the interleaving under test did not happen", reads)
+	}
+	if n := len(resolver.requests()); n != 0 {
+		t.Errorf("next-source was asked %d times, want 0: the superseded child's timeout passed the generation gate before the operator's switch and asked for a buffering failover after it", n)
+	}
+	if got := ch.Source().StreamID; got != 2 {
+		t.Errorf("the channel is on stream %d, want the operator's stream 2: the superseded child's timeout failed the operator's choice over", got)
+	}
+	if n := len(events.of("channel_failover")); n != 0 {
+		t.Errorf("channel_failover raised %d times, want 0: the superseded child's timeout was reported as a failover of the operator's source", n)
+	}
+	if switchesAfter != switchesBefore {
+		t.Errorf("the switch budget moved from %d to %d, want unchanged: the superseded child's timeout spent a switch", switchesBefore, switchesAfter)
+	}
+}

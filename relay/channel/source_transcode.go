@@ -390,10 +390,14 @@ func (r *stderrReader) progress(line string) {
 		// the channel has parked the new source and cancelled this attempt.
 		// On failure the channel stays buffering and the detector DEFERS:
 		// the next ask is one buffering_timeout away, not one progress
-		// record away as it was in Python (:1210, issue #302).
+		// record away as it was in Python (:1210, issue #302). The gate at
+		// the top of this method ran in an earlier critical section, so a
+		// switch can land between it and here; failoverFromBuffering
+		// re-checks this child's generation under switchMu and refuses,
+		// asking nothing, when the channel has moved on.
 		bufferingFor := r.detector.BufferingFor()
 		s.log().Error("buffering timeout reached", "channel", s.channelID(), "speed", *p.Speed, "buffering_for", bufferingFor.Round(100*time.Millisecond), "timeout", r.detector.Timeout)
-		if s.channel != nil && s.channel.failoverFromBuffering(bufferingFor) {
+		if s.channel != nil && s.channel.failoverFromBuffering(s.gen, bufferingFor) {
 			s.log().Info("switched to the next stream after a buffering timeout", "channel", s.channelID())
 			// :1185-1186, the successful-switch branch: buffering cleared
 			// and the clock forgotten. The process this reader belongs to
