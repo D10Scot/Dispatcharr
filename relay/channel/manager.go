@@ -348,6 +348,7 @@ func (m *Manager) publish(id string, client *Client, started Started) *Channel {
 		healthy:         true,
 		lastData:        now(),
 		tried:           map[int]bool{},
+		advanced:        make(chan struct{}, 1),
 		currentStreamID: started.Info.StreamID,
 		failures:        failureCounter{window: started.Tuning.RetryWindow, now: now},
 		cancel:          cancel,

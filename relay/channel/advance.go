@@ -67,12 +67,22 @@ func (c *Channel) Advance(resolved Resolved, resetTried bool) bool {
 	// (failoverFromBuffering). Cancelling the attempt is what makes it
 	// return: update_url closes the socket or the transcode process at the
 	// same point (:1481-1486).
+	//
+	// With no attempt running (the retry backoff, or between attempts)
+	// there is nothing to cancel: the run loop checks for a parked source
+	// before it starts the next attempt, and the signal cuts a backoff
+	// short so the operator's choice is not held behind it.
 	c.mu.Lock()
 	c.pending = &resolved
 	cancel := c.cancelAttempt
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	} else {
+		select {
+		case c.advanced <- struct{}{}:
+		default:
+		}
 	}
 	return true
 }

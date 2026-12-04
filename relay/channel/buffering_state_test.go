@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -360,5 +363,819 @@ func TestASupersededChildsTimeoutThatPassedTheGateCannotFailTheOperatorsChoiceOv
 	}
 	if got := logs.String(); strings.Contains(got, "failed to switch to the next stream after a buffering timeout") {
 		t.Errorf("the superseded child's reader logged a failed switch after the operator's switch succeeded: a refusal for a stale generation is not a failure, and the reader must return quietly:\n%s", got)
+	}
+}
+
+// pendingForTest is the parked source's stream id (0 when none), read under
+// mu without taking it.
+func (c *Channel) pendingForTest() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.pending == nil {
+		return 0
+	}
+	return c.pending.Info.StreamID
+}
+
+// A BUFFERING FAILOVER'S PARK CANNOT OVERWRITE A LATER OPERATOR'S CHOICE.
+// failoverFromBuffering switched under switchMu and parked the new source
+// after releasing it, so an operator's Advance could take switchMu in
+// between, apply its own source and park it, and the buffering failover's
+// park then overwrote it: the run loop adopted the failover's source while
+// the channel's metadata named the operator's, and channel_failover came
+// after the operator's stream_switch. No hook reaches the window between
+// the release and the park, so this drives the switch itself
+// (bufferingSwitch) and asserts what must be true the moment it returns,
+// with switchMu released: the source is parked and the switch counted.
+// That the park is made under the lock, rather than merely before the
+// return, is pinned by reading. The operator's Advance in that window is
+// then the last park, and the one the loop adopts.
+func TestAnOperatorAdvanceAfterABufferingFailoverIsNotOverwrittenByTheFailoversPark(t *testing.T) {
+	t.Parallel()
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
+	t.Cleanup(m.StopAll)
+	failoverSource := newHeldTranscode(nil)
+	resolver := &fakeResolver{answers: []Resolved{{
+		Source: failoverSource,
+		Info:   SourceInfo{URL: "http://provider.invalid/alternate.ts", StreamID: 3, M3UProfileID: 1},
+	}}}
+	ch, release := attachWith(t, m, "park-under-switchmu", flowingSource{}, transcodeTuning(1.0, time.Second), resolver)
+	t.Cleanup(release)
+	waitFor(t, "the channel to go active", 10*time.Second, func() bool { return ch.State() == StateActive })
+
+	switchesBefore := ch.switchCount()
+	// The first result (the attempt's cancel) is not used: the Advance below
+	// cancels the running attempt itself.
+	_, result := ch.bufferingSwitch(context.Background(), ch.sourceGenForTest())
+	if result != bufferingSwitched {
+		t.Fatalf("bufferingSwitch = %d, want bufferingSwitched", result)
+	}
+	if got := ch.pendingForTest(); got != 3 {
+		t.Errorf("parked stream = %d when the buffering switch released switchMu, want the failover's stream 3: the park is made after the release, so an operator's Advance in that window has its own park overwritten", got)
+	}
+	if got := ch.switchCount(); got != switchesBefore+1 {
+		t.Errorf("switch count = %d when the buffering switch released switchMu, want %d: the switch was counted after the release", got, switchesBefore+1)
+	}
+
+	operator := newHeldTranscode(nil)
+	if !ch.Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false) {
+		t.Fatal("the operator's switch was refused")
+	}
+	select {
+	case <-failoverSource.started:
+		t.Fatal("the run loop ran the buffering failover's source after the operator's switch: the failover's park overwrote the operator's")
+	case ctx := <-operator.started:
+		if ctx.Err() != nil {
+			t.Fatalf("the operator's source was cancelled at once: %v", ctx.Err())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("neither source ran after the operator's switch")
+	}
+	if got := ch.Source().StreamID; got != 2 {
+		t.Errorf("the channel's metadata names stream %d, want the operator's stream 2", got)
+	}
+}
+
+// onEventSink records every event and runs do, once, on the first event of
+// type typ, synchronously on the goroutine that raised it. do is set before
+// the action that leads to that event, which orders the write before the
+// read.
+type onEventSink struct {
+	eventLog
+	typ  string
+	once sync.Once
+	do   func()
+}
+
+func (s *onEventSink) Emit(e Event) {
+	s.eventLog.Emit(e)
+	if e.Type == s.typ && s.do != nil {
+		s.once.Do(s.do)
+	}
+}
+
+// onLogHandler discards every record and runs do on the n-th record whose
+// message is msg, synchronously on the goroutine that logged it. do may log:
+// the handler holds no lock while it runs.
+type onLogHandler struct {
+	msg  string
+	n    int32
+	seen *atomic.Int32
+	do   func(time.Time)
+	// count, when set, counts the records whose message is countMsg.
+	countMsg string
+	count    *atomic.Int32
+}
+
+func (h onLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h onLogHandler) WithAttrs([]slog.Attr) slog.Handler       { return h }
+func (h onLogHandler) WithGroup(string) slog.Handler            { return h }
+func (h onLogHandler) Handle(_ context.Context, r slog.Record) error {
+	if h.count != nil && r.Message == h.countMsg {
+		h.count.Add(1)
+	}
+	if r.Message == h.msg && h.seen.Add(1) == h.n {
+		h.do(time.Now())
+	}
+	return nil
+}
+
+// AN OPERATOR'S ADVANCE WITH NO ATTEMPT RUNNING IS ADOPTED BEFORE THE OLD
+// SOURCE RUNS AGAIN, AND NO ATTEMPT IS ANNOUNCED FOR IT. An Advance that
+// lands between attempts -- in the retry backoff -- applies its source and
+// parks it with no attempt to cancel. The run loop took a parked source
+// only after an attempt returned, so it ran the OLD source again first,
+// under the new generation and with the channel's metadata naming the
+// operator's choice; a healthy old source played on indefinitely. Adopted
+// after the next attempt was announced, it raised a channel_reconnect for a
+// reconnect that was never made (at a failure count above zero) and logged
+// a "connection attempt" that was never made. The Advance is made from the record that
+// announces the backoff, on the run goroutine, with no attempt running.
+func TestAnOperatorAdvanceWithNoAttemptRunningIsAdoptedBeforeTheOldSourceRunsAgain(t *testing.T) {
+	t.Parallel()
+	events := &eventLog{}
+	var seen, attempts atomic.Int32
+	var chp atomic.Pointer[Channel]
+	operator := newHeldTranscode(nil)
+	handler := onLogHandler{msg: "reconnecting after a connection failure", n: 1, seen: &seen, do: func(time.Time) {
+		if !chp.Load().Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false) {
+			t.Error("the operator's switch was refused")
+		}
+	}, countMsg: "connection attempt", count: &attempts}
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Events: events, Log: slog.New(handler)})
+	t.Cleanup(m.StopAll)
+	old := newEndableTranscode("http://provider.invalid/primary.ts")
+	ch, release := attachWith(t, m, "advance-between-attempts", old, testTuning(), &fakeResolver{})
+	t.Cleanup(release)
+	chp.Store(ch)
+	old.awaitRun(t)
+	old.end <- errors.New("upstream reset")
+
+	select {
+	case <-old.started:
+		t.Fatalf("the old source ran again after the operator's switch, which landed with no attempt running and parked stream 2: the run loop took the parked source only after an attempt, so the old source played under metadata naming stream %d", ch.Source().StreamID)
+	case ctx := <-operator.started:
+		if ctx.Err() != nil {
+			t.Fatalf("the operator's source was cancelled at once: %v", ctx.Err())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("neither source ran after the operator's switch")
+	}
+	if got := ch.Source().StreamID; got != 2 {
+		t.Errorf("the channel's metadata names stream %d, want the operator's stream 2", got)
+	}
+	if n := len(events.of("channel_reconnect")); n != 0 {
+		t.Errorf("channel_reconnect raised %d times, want 0: the old source's next attempt was announced and then the operator's parked source adopted in its place, so the reconnect was never made", n)
+	}
+	if n := attempts.Load(); n != 2 {
+		t.Errorf("\"connection attempt\" logged %d times, want 2 (the old source's first, the operator's first): an attempt was announced and then the operator's parked source adopted in its place, so it was never made", n)
+	}
+}
+
+// AN OPERATOR'S ADVANCE AS RETRIES RUN OUT IS ADOPTED, NOT FAILED OVER ON
+// TOP OF. The Advance lands after the last attempt ended and before the run
+// loop's max_retries_exceeded failover; it parks its source. The failover
+// then asked next-source about the source the operator had replaced and
+// switched the channel to its answer, so the operator's choice was
+// overridden (or, adopted later, played under the failover's metadata).
+// The Advance is made from the connection_failed channel_error, which the
+// loop raises between the last attempt and the failover.
+func TestAnOperatorAdvanceAsRetriesRunOutIsAdoptedInsteadOfAFailover(t *testing.T) {
+	t.Parallel()
+	sink := &onEventSink{typ: "channel_error"}
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Events: sink})
+	t.Cleanup(m.StopAll)
+	old := newEndableTranscode("http://provider.invalid/primary.ts")
+	failoverSource := newHeldTranscode(nil)
+	resolver := &fakeResolver{answers: []Resolved{{
+		Source: failoverSource,
+		Info:   SourceInfo{URL: "http://provider.invalid/alternate.ts", StreamID: 3, M3UProfileID: 1},
+	}}}
+	tuning := testTuning()
+	tuning.MaxRetries = 1
+	ch, release := attachWith(t, m, "advance-as-retries-run-out", old, tuning, resolver)
+	t.Cleanup(release)
+	old.awaitRun(t)
+	switchesBefore := ch.switchCount()
+
+	operator := newHeldTranscode(nil)
+	sink.do = func() {
+		if !ch.Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false) {
+			t.Error("the operator's switch was refused")
+		}
+	}
+	old.end <- errors.New("upstream reset")
+
+	select {
+	case <-failoverSource.started:
+		t.Fatalf("the max_retries_exceeded failover's source ran after the operator's switch parked stream 2: the failover was made on top of the operator's choice (metadata names stream %d)", ch.Source().StreamID)
+	case ctx := <-operator.started:
+		if ctx.Err() != nil {
+			t.Fatalf("the operator's source was cancelled at once: %v", ctx.Err())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("neither source ran after the operator's switch")
+	}
+	if n := len(resolver.requests()); n != 0 {
+		t.Errorf("next-source was asked %d times, want 0: the run loop failed over on top of the operator's parked switch", n)
+	}
+	if got := ch.Source().StreamID; got != 2 {
+		t.Errorf("the channel's metadata names stream %d, want the operator's stream 2: the failover renamed the channel after the operator's switch", got)
+	}
+	if got := ch.switchCount(); got != switchesBefore {
+		t.Errorf("switch count = %d, want %d: adopting the operator's parked switch spent a switch", got, switchesBefore)
+	}
+}
+
+// backoffAdvance drives an old source through `failures` failed attempts
+// and makes an operator's Advance from the failures-th "reconnecting after
+// a connection failure" record, through advance (synchronous, or from a
+// goroutine). It returns how long after that record the operator's source
+// started, and the backoff the record announced.
+func backoffAdvance(t *testing.T, id string, failures int, advance func(do func())) (time.Duration, time.Duration) {
+	t.Helper()
+	var seen atomic.Int32
+	var logged atomic.Int64
+	var ch *Channel
+	var chMu sync.Mutex
+	operator := newHeldTranscode(nil)
+	do := func() {
+		chMu.Lock()
+		c := ch
+		chMu.Unlock()
+		if !c.Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false) {
+			t.Error("the operator's switch was refused")
+		}
+	}
+	handler := onLogHandler{msg: "reconnecting after a connection failure", n: int32(failures), seen: &seen, do: func(at time.Time) {
+		logged.Store(at.UnixNano())
+		advance(do)
+	}}
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Log: slog.New(handler)})
+	t.Cleanup(m.StopAll)
+	old := newEndableTranscode("http://provider.invalid/primary.ts")
+	tuning := testTuning()
+	tuning.MaxRetries = failures + 2
+	c, release := attachWith(t, m, id, old, tuning, &fakeResolver{})
+	t.Cleanup(release)
+	chMu.Lock()
+	ch = c
+	chMu.Unlock()
+	for i := 0; i < failures; i++ {
+		old.awaitRun(t)
+		old.end <- errors.New("upstream reset")
+	}
+	select {
+	case <-old.started:
+		t.Fatal("the old source ran again after the operator's switch during the retry backoff")
+	case <-operator.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("neither source ran after the operator's switch")
+	}
+	started := time.Now()
+	return started.Sub(time.Unix(0, logged.Load())), retryBackoff(failures)
+}
+
+// AN OPERATOR'S ADVANCE CUTS THE RETRY BACKOFF SHORT. An Advance that lands
+// while the run loop waits out a retry backoff has no attempt to cancel; the
+// loop waited the backoff out (up to three seconds) before it noticed the
+// parked source. The Advance here lands mid-wait, from a goroutine, 50 ms
+// into the fourth failure's 1 s backoff (long enough that a loaded -race
+// run cannot push the goroutine past it); the operator's source must start
+// before the backoff would have ended.
+func TestAnOperatorAdvanceDuringTheRetryBackoffCutsItShort(t *testing.T) {
+	t.Parallel()
+	elapsed, wait := backoffAdvance(t, "advance-mid-backoff", 4, func(do func()) {
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			do()
+		}()
+	})
+	if elapsed >= wait {
+		t.Fatalf("the operator's source started %v after the backoff began, want under the %v backoff: the operator's switch waited the backoff out", elapsed, wait)
+	}
+}
+
+// The same, with the Advance made before the wait begins (from the record
+// that announces the fourth failure's 1 s backoff): the drain of a stale
+// signal must not swallow it.
+func TestAnOperatorAdvanceJustBeforeTheRetryBackoffSkipsIt(t *testing.T) {
+	t.Parallel()
+	elapsed, wait := backoffAdvance(t, "advance-before-backoff", 4, func(do func()) { do() })
+	if elapsed >= wait {
+		t.Fatalf("the operator's source started %v after the backoff was announced, want under the %v backoff: the operator's switch parked before the wait began and the wait ran anyway", elapsed, wait)
+	}
+}
+
+// inFailureRecord reports whether the caller is the run loop recording an
+// attempt's failure: recordFailure here, failureCounter.record before it.
+func inFailureRecord() bool {
+	pcs := make([]uintptr, 32)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+	for {
+		f, more := frames.Next()
+		if strings.HasSuffix(f.Function, "Channel).recordFailure") || strings.HasSuffix(f.Function, "failureCounter).record") {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
+// advanceAtFailureRecord is a channel on an endable old source whose first
+// attempt fails, with an operator's Advance made from the clock read of the
+// run loop's failure record: after the post-attempt check found nothing
+// parked, and before the failure is counted.
+func advanceAtFailureRecord(t *testing.T, id string, maxRetries int) (*Channel, heldTranscode, endableTranscode, heldTranscode, *fakeResolver, *eventLog) {
+	t.Helper()
+	var armed atomic.Bool
+	var chp atomic.Pointer[Channel]
+	operator := newHeldTranscode(nil)
+	clock := func() time.Time {
+		if armed.Load() && inFailureRecord() && armed.CompareAndSwap(true, false) {
+			if !chp.Load().Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false) {
+				t.Error("the operator's switch was refused")
+			}
+		}
+		return time.Now()
+	}
+	events := &eventLog{}
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Now: clock, Events: events})
+	t.Cleanup(m.StopAll)
+	old := newEndableTranscode("http://provider.invalid/primary.ts")
+	failoverSource := newHeldTranscode(nil)
+	resolver := &fakeResolver{answers: []Resolved{{Source: failoverSource, Info: SourceInfo{URL: "http://provider.invalid/alternate.ts", StreamID: 3, M3UProfileID: 1}}}}
+	tuning := testTuning()
+	tuning.MaxRetries = maxRetries
+	ch, release := attachWith(t, m, id, old, tuning, resolver)
+	t.Cleanup(release)
+	chp.Store(ch)
+	old.awaitRun(t)
+	armed.Store(true)
+	old.end <- errors.New("upstream reset")
+	return ch, operator, old, failoverSource, resolver, events
+}
+
+// awaitOperator waits for the operator's source to start, failing if the
+// old or the failover's source starts instead.
+func awaitOperator(t *testing.T, ch *Channel, operator heldTranscode, old endableTranscode, failoverSource heldTranscode, why string) {
+	t.Helper()
+	select {
+	case ctx := <-operator.started:
+		if ctx.Err() != nil {
+			t.Fatalf("the operator's source was cancelled at once: %v", ctx.Err())
+		}
+	case <-old.started:
+		t.Fatal("the old source ran again after the operator's switch")
+	case <-failoverSource.started:
+		t.Fatalf("the failover's source ran after the operator's switch (metadata names stream %d)", ch.Source().StreamID)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("neither source ran in 5 s after the operator's switch: %s (failures=%d, parked stream=%d, metadata stream=%d)", why, ch.failureCount(), ch.pendingForTest(), ch.Source().StreamID)
+	}
+}
+
+// AN OLD SOURCE'S FAILURE IS NOT CHARGED TO THE OPERATOR'S SOURCE, AND
+// CANNOT WEDGE THE RUN LOOP. The Advance lands after the attempt returned and
+// the post-attempt check found nothing parked, but before the failure was
+// recorded: the switch cleared the count, and the old source's failure was
+// then recorded against the operator's source. At MaxRetries 1 that count
+// was at its bound when failover() adopted the park, so the inner loop could
+// not start and the outer loop spun with no source running.
+func TestAnOldSourcesFailureRecordedAfterAnAdvanceCannotWedgeTheRunLoop(t *testing.T) {
+	t.Parallel()
+	ch, operator, old, failoverSource, resolver, events := advanceAtFailureRecord(t, "advance-at-record-1", 1)
+	awaitOperator(t, ch, operator, old, failoverSource, "the old source's failure was charged to the adopted source at the retry bound, so the inner loop never started it")
+	if n := len(resolver.requests()); n != 0 {
+		t.Errorf("next-source was asked %d times, want 0", n)
+	}
+	if got := ch.Source().StreamID; got != 2 {
+		t.Errorf("the channel's metadata names stream %d, want the operator's stream 2", got)
+	}
+	if n := len(events.of("channel_error")); n != 0 {
+		t.Errorf("channel_error raised %d times, want 0: the old source's failure after the operator's switch was counted against the operator's source", n)
+	}
+}
+
+// The same interleaving at a retry bound above one: no wedge, but the old
+// source's failure was charged to the operator's source and the operator's
+// first attempt announced as a reconnect.
+func TestAnOldSourcesFailureRecordedAfterAnAdvanceIsNotChargedToTheOperatorsSource(t *testing.T) {
+	t.Parallel()
+	ch, operator, old, failoverSource, _, events := advanceAtFailureRecord(t, "advance-at-record-3", 3)
+	awaitOperator(t, ch, operator, old, failoverSource, "the operator's source never started")
+	if got := ch.failureCount(); got != 0 {
+		t.Errorf("failure count = %d as the operator's source runs, want 0: the old source's failure was charged to the operator's source", got)
+	}
+	if n := len(events.of("channel_reconnect")); n != 0 {
+		t.Errorf("channel_reconnect raised %d times, want 0: the operator's first attempt was announced as a reconnect, because the old source's failure was charged to it", n)
+	}
+}
+
+// ADOPTING A PARKED SOURCE CLEARS THE FAILURE HISTORY. The Advance's switch
+// clears the count and its park follows in a later critical section; a
+// failure the run loop records between the two is counted against a cleared
+// counter and is not seen by the record's own park check. At MaxRetries 1
+// that count is at its bound, and failover() adopts the park: unless the
+// adoption clears the history, the inner loop cannot start the operator's
+// source. The test holds the run loop in its record's clock read until the
+// switch has cleared the count (stream_switch is raised between the clear
+// and the park), and holds the Advance there until the failure is counted.
+func TestAdoptingAParkedSourceClearsAFailureCountedBetweenTheSwitchAndThePark(t *testing.T) {
+	t.Parallel()
+	var armed atomic.Bool
+	inRecord := make(chan struct{})
+	cleared := make(chan struct{})
+	clock := func() time.Time {
+		if armed.Load() && inFailureRecord() && armed.CompareAndSwap(true, false) {
+			close(inRecord)
+			select {
+			case <-cleared:
+			case <-time.After(10 * time.Second):
+				// On the run goroutine, so Error rather than Fatal.
+				t.Error("the Advance's switch never raised stream_switch: the seam between the switch's clear and its park is gone, and the run loop was released without it")
+			}
+		}
+		return time.Now()
+	}
+	var chp atomic.Pointer[Channel]
+	sink := &onEventSink{typ: "stream_switch"}
+	sink.do = func() {
+		close(cleared)
+		waitFor(t, "the old source's failure to be counted", 5*time.Second, func() bool { return chp.Load().failureCount() == 1 })
+	}
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Now: clock, Events: sink})
+	t.Cleanup(m.StopAll)
+	old := newEndableTranscode("http://provider.invalid/primary.ts")
+	failoverSource := newHeldTranscode(nil)
+	resolver := &fakeResolver{answers: []Resolved{{Source: failoverSource, Info: SourceInfo{URL: "http://provider.invalid/alternate.ts", StreamID: 3, M3UProfileID: 1}}}}
+	tuning := testTuning()
+	tuning.MaxRetries = 1
+	ch, release := attachWith(t, m, "advance-clear-then-park", old, tuning, resolver)
+	t.Cleanup(release)
+	chp.Store(ch)
+	old.awaitRun(t)
+	armed.Store(true)
+	old.end <- errors.New("upstream reset")
+	select {
+	case <-inRecord:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the run loop never read its clock while recording the old source's failure: inFailureRecord no longer matches the record's frame (recordFailure), so the seam this test holds is gone")
+	}
+
+	operator := newHeldTranscode(nil)
+	if !ch.Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false) {
+		t.Fatal("the operator's switch was refused")
+	}
+	awaitOperator(t, ch, operator, old, failoverSource, "the adopted source inherited a failure count at the retry bound, so the inner loop never started it")
+	if n := len(resolver.requests()); n != 0 {
+		t.Errorf("next-source was asked %d times, want 0", n)
+	}
+	if got := ch.Source().StreamID; got != 2 {
+		t.Errorf("the channel's metadata names stream %d, want the operator's stream 2", got)
+	}
+}
+
+// silentAfterWriteSource is a deadAirSource that, once cancelled, calls
+// onCancel (once) before returning, so a test can act while the attempt the
+// health monitor ended has not yet returned.
+type silentAfterWriteSource struct {
+	onCancel func()
+	once     *sync.Once
+}
+
+func (s silentAfterWriteSource) Run(ctx context.Context, sink io.Writer) error {
+	err := deadAirSource{packets: 8, lastWrite: &timeCell{}}.Run(ctx, sink)
+	if ctx.Err() != nil && s.onCancel != nil {
+		s.once.Do(s.onCancel)
+	}
+	return err
+}
+
+func deadAirTuning() Tuning {
+	tuning := testTuning()
+	tuning.ConnectionTimeout = 300 * time.Millisecond
+	tuning.HealthCheckInterval = 50 * time.Millisecond
+	return tuning
+}
+
+// A HEALTH-MONITOR SWITCH RAISED AGAINST A SOURCE THE OPERATOR HAS REPLACED
+// DOES NOT FAIL OVER ON TOP OF THE OPERATOR'S CHOICE. The monitor sets
+// needs_switch on a dead-air source and cancels its attempt; the operator's
+// Advance lands before that attempt has returned (a real ffmpeg takes up to
+// ffmpeg.KillWait). The run loop adopted the operator's source after the
+// attempt, and the still-set flag then ran the health_monitor failover,
+// which asked next-source and switched away from the operator's stream.
+func TestAHealthMonitorSwitchAgainstAReplacedSourceDoesNotFailOverTheOperatorsChoice(t *testing.T) {
+	t.Parallel()
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
+	t.Cleanup(m.StopAll)
+	alternate := newHeldTranscode(nil)
+	resolver := &fakeResolver{answers: []Resolved{{Source: alternate, Info: SourceInfo{URL: "http://provider.invalid/alternate.ts", StreamID: 3, M3UProfileID: 1}}}}
+	operator := newHeldTranscode(nil)
+	var chp atomic.Pointer[Channel]
+	advanced := make(chan bool, 1)
+	source := silentAfterWriteSource{once: &sync.Once{}, onCancel: func() {
+		c := chp.Load()
+		if !c.flagSet(&c.needsSwitch) {
+			advanced <- false
+			return
+		}
+		advanced <- c.Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false)
+	}}
+	ch, release := attachWith(t, m, "stale-needs-switch", source, deadAirTuning(), resolver)
+	t.Cleanup(release)
+	chp.Store(ch)
+
+	select {
+	case ok := <-advanced:
+		if !ok {
+			t.Fatal("the attempt ended without the health monitor's switch request, or the operator's switch was refused")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the health monitor never ended the dead-air attempt")
+	}
+	select {
+	case <-alternate.started:
+		t.Fatalf("the health_monitor failover ran on top of the operator's adopted source: next-source asked %d times, metadata names stream %d", len(resolver.requests()), ch.Source().StreamID)
+	case ctx := <-operator.started:
+		if ctx.Err() != nil {
+			t.Fatalf("the operator's source was cancelled at once: %v", ctx.Err())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("neither source ran after the operator's switch")
+	}
+	if n := len(resolver.requests()); n != 0 {
+		t.Errorf("next-source was asked %d times, want 0: a health-monitor switch request raised against the replaced source failed the operator's choice over", n)
+	}
+	if got := ch.Source().StreamID; got != 2 {
+		t.Errorf("the channel's metadata names stream %d, want the operator's stream 2", got)
+	}
+}
+
+// THE HEALTH-MONITOR FAILOVER ADOPTS A PARKED SOURCE, AND SPENDS NO SWITCH
+// ON IT. The monitor ends a dead-air attempt; the operator's Advance lands
+// after the attempt returned and the run loop decided to leave for the
+// switch (from its "stream needs to switch" record), before the
+// health_monitor failover. The failover adopts the park instead of asking
+// next-source, and an operator's switch is not counted against
+// MAX_STREAM_SWITCHES.
+func TestTheHealthMonitorFailoverAdoptsAParkedOperatorSwitchWithoutCountingIt(t *testing.T) {
+	t.Parallel()
+	var seen atomic.Int32
+	var chp atomic.Pointer[Channel]
+	operator := newHeldTranscode(nil)
+	handler := onLogHandler{msg: "stream needs to switch", n: 1, seen: &seen, do: func(time.Time) {
+		if !chp.Load().Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false) {
+			t.Error("the operator's switch was refused")
+		}
+	}}
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Log: slog.New(handler)})
+	t.Cleanup(m.StopAll)
+	alternate := newHeldTranscode(nil)
+	resolver := &fakeResolver{answers: []Resolved{{Source: alternate, Info: SourceInfo{URL: "http://provider.invalid/alternate.ts", StreamID: 3, M3UProfileID: 1}}}}
+	ch, release := attachWith(t, m, "health-adopts-park", silentAfterWriteSource{once: &sync.Once{}}, deadAirTuning(), resolver)
+	t.Cleanup(release)
+	chp.Store(ch)
+	switchesBefore := ch.switchCount()
+
+	select {
+	case <-alternate.started:
+		t.Fatalf("the health_monitor failover asked next-source on top of the operator's parked switch (metadata names stream %d)", ch.Source().StreamID)
+	case ctx := <-operator.started:
+		if ctx.Err() != nil {
+			t.Fatalf("the operator's source was cancelled at once: %v", ctx.Err())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("neither source ran after the operator's switch")
+	}
+	if n := len(resolver.requests()); n != 0 {
+		t.Errorf("next-source was asked %d times, want 0", n)
+	}
+	if got := ch.switchCount(); got != switchesBefore {
+		t.Errorf("switch count = %d, want %d: the health_monitor branch counted the operator's parked switch against MAX_STREAM_SWITCHES", got, switchesBefore)
+	}
+}
+
+// A STALE BACKOFF SIGNAL DOES NOT CUT A LATER BACKOFF SHORT. An Advance with
+// no attempt running signals the backoff; when its park is adopted elsewhere
+// (here by the run loop's failure record, the Advance being made from that
+// record's clock read) the signal is left unread. The adopted source's first
+// failure must then wait its whole backoff: without the drain, the stale
+// signal ended it at once.
+func TestAStaleAdvanceSignalDoesNotCutALaterBackoffShort(t *testing.T) {
+	t.Parallel()
+	var armed atomic.Bool
+	var chp atomic.Pointer[Channel]
+	operator := newEndableTranscode("http://provider.invalid/operator.ts")
+	clock := func() time.Time {
+		if armed.Load() && inFailureRecord() && armed.CompareAndSwap(true, false) {
+			if !chp.Load().Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false) {
+				t.Error("the operator's switch was refused")
+			}
+		}
+		return time.Now()
+	}
+	var seen atomic.Int32
+	var logged atomic.Int64
+	handler := onLogHandler{msg: "reconnecting after a connection failure", n: 1, seen: &seen, do: func(at time.Time) { logged.Store(at.UnixNano()) }}
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Now: clock, Log: slog.New(handler)})
+	t.Cleanup(m.StopAll)
+	old := newEndableTranscode("http://provider.invalid/primary.ts")
+	ch, release := attachWith(t, m, "stale-signal", old, testTuning(), &fakeResolver{})
+	t.Cleanup(release)
+	chp.Store(ch)
+	old.awaitRun(t)
+	armed.Store(true)
+	old.end <- errors.New("upstream reset") // the Advance parks and signals; the failure record adopts the park
+	operator.awaitRun(t)
+	operator.end <- errors.New("upstream reset")
+	operator.awaitRun(t)
+	if n := seen.Load(); n != 1 {
+		t.Fatalf("%d backoffs were announced, want 1 (the operator's source's)", n)
+	}
+	elapsed := time.Since(time.Unix(0, logged.Load()))
+	if wait := retryBackoff(1); elapsed < wait {
+		t.Fatalf("the operator's source was retried %v after its backoff began, want at least the %v backoff: a signal left by the earlier Advance, whose park the failure record adopted, cut the wait short", elapsed, wait)
+	}
+}
+
+// THE FAILURE COUNTER IS WRITTEN UNDER mu. An operator's Advance clears the
+// count (applySwitch, under mu) from its own goroutine while the run loop
+// records the attempt's failure; with the record outside mu the two were a
+// data race. This pins recordFailure's lock only, and only under -race: an
+// Advance is fired from a second goroutine 0 to 40 µs after the attempt's
+// end, which draws the race in well under a second when the lock is
+// missing. It can miss the interleaving on a given run but cannot fail
+// falsely. failureCount's lock on the run loop's read of the count is
+// pinned by reading.
+func TestTheFailureCounterIsNotRacedByAnAdvanceAroundAnAttemptsEnd(t *testing.T) {
+	t.Parallel()
+	for i := 0; i < 300; i++ {
+		m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
+		old := newEndableTranscode("http://provider.invalid/primary.ts")
+		ch, release := attachWith(t, m, "failure-counter-race", old, testTuning(), &fakeResolver{})
+		var attempt context.Context
+		select {
+		case attempt = <-old.started:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("iteration %d: the old source never ran", i)
+		}
+		operator := newHeldTranscode(nil)
+		go func(delay time.Duration) {
+			time.Sleep(delay)
+			ch.Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false)
+		}(time.Duration(i%40) * time.Microsecond)
+		// The Advance may land first and cancel the old attempt, which then
+		// returns on its own and never reads end.
+		select {
+		case old.end <- errors.New("upstream reset"):
+		case <-attempt.Done():
+		}
+		select {
+		case <-operator.started:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iteration %d: the operator's source never ran (failures=%d)", i, ch.failureCount())
+		}
+		release()
+		m.StopAll()
+	}
+}
+
+// stableThenSilent writes, lets 31 seconds pass on the channel's clock and
+// writes again (so the connection reads as stable, past the monitor's
+// 30-second threshold), lets another 31 pass (past its action cooldown), and
+// then goes silent. Once cancelled it calls onCancel, then closes ended.
+type stableThenSilent struct {
+	payload  []byte
+	offset   *atomic.Int64
+	onCancel func()
+	ended    chan struct{}
+}
+
+func (s stableThenSilent) Run(ctx context.Context, sink io.Writer) error {
+	if _, err := sink.Write(s.payload); err != nil {
+		return err
+	}
+	s.offset.Add(int64(31 * time.Second))
+	if _, err := sink.Write(s.payload); err != nil {
+		return err
+	}
+	s.offset.Add(int64(31 * time.Second))
+	<-ctx.Done()
+	if s.onCancel != nil {
+		s.onCancel()
+	}
+	if s.ended != nil {
+		close(s.ended)
+	}
+	return ctx.Err()
+}
+
+// A STALLED SOURCE ADOPTED OVER A HEALTH RECONNECT IS STILL ACTED ON BY THE
+// HEALTH MONITOR. The monitor raises needs_reconnect on a stable source that
+// stalled and cancels it; an operator's Advance lands before that attempt
+// returns, and the run loop adopts the operator's source after it. The loop
+// clears needs_reconnect only on the pass that falls through to the failure
+// accounting, which the adoption skips, so the flag stayed set against the
+// operator's source and shut the monitor's own `if not needs_reconnect`
+// guard: when that source stalled after a stable run in its turn, nothing
+// ever cancelled it. Adoption clears the flag with the rest of what belonged
+// to the replaced source.
+func TestAStalledSourceAdoptedOverAHealthReconnectIsStillActedOnByTheMonitor(t *testing.T) {
+	t.Parallel()
+	_, payload := assetFile(t, 8)
+	var offset atomic.Int64
+	clock := func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Now: clock})
+	t.Cleanup(m.StopAll)
+	var chp atomic.Pointer[Channel]
+	operatorEnded := make(chan struct{})
+	operator := stableThenSilent{payload: payload, offset: &offset, ended: operatorEnded}
+	flagAtAdvance := make(chan bool, 1)
+	first := stableThenSilent{payload: payload, offset: &offset, onCancel: func() {
+		c := chp.Load()
+		flagAtAdvance <- c.flagSet(&c.needsReconnect)
+		if !c.Advance(Resolved{Source: operator, Info: SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1}}, false) {
+			t.Error("the operator's switch was refused")
+		}
+	}}
+	ch, release := attachWith(t, m, "stale-needs-reconnect", first, deadAirTuning(), &fakeResolver{})
+	t.Cleanup(release)
+	chp.Store(ch)
+
+	select {
+	case set := <-flagAtAdvance:
+		if !set {
+			t.Fatal("the monitor cancelled the first source without raising needs_reconnect: the stable-run reconnect this test needs did not happen")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the monitor never cancelled the first source")
+	}
+	select {
+	case <-operatorEnded:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the operator's source stalled after a stable run and the health monitor did not act on it in 5 s (needs_reconnect=%v, healthy=%v, stream=%d): a needs_reconnect raised against the replaced source survived the adoption and shut the monitor's guard", ch.flagSet(&ch.needsReconnect), ch.Healthy(), ch.Source().StreamID)
+	}
+}
+
+// scriptedSource runs one scripted behaviour per attempt: "fail" returns an
+// error at once, "deadair" writes a few packets and goes silent until
+// cancelled, "hold" signals held and waits until cancelled. Every attempt
+// is reported on attempts, in order.
+type scriptedSource struct {
+	script   []string
+	n        *atomic.Int32
+	attempts chan string
+}
+
+func (s scriptedSource) Run(ctx context.Context, sink io.Writer) error {
+	i := int(s.n.Add(1)) - 1
+	step := "hold"
+	if i < len(s.script) {
+		step = s.script[i]
+	}
+	s.attempts <- step
+	switch step {
+	case "fail":
+		return errors.New("upstream reset")
+	case "deadair":
+		return deadAirSource{packets: 8, lastWrite: &timeCell{}}.Run(ctx, sink)
+	default:
+		<-ctx.Done()
+		return ctx.Err()
+	}
+}
+
+// A HEALTH-MONITOR SWITCH THAT FINDS NO ALTERNATE RETRIES THE SAME SOURCE
+// WITH A CLEAR FAILURE HISTORY. "Continue with normal flow" (:428-438): the
+// health_monitor failover found nothing, so the loop retries the current
+// URL, and the failures the source had before the stall are cleared
+// (clearFailures). With MAX_RETRIES 2 and one failure before the stall, a
+// failure after it would otherwise exhaust the source at once and ask
+// next-source a second time for max_retries_exceeded.
+func TestAHealthMonitorSwitchWithNoAlternateRetriesWithAClearFailureHistory(t *testing.T) {
+	t.Parallel()
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
+	t.Cleanup(m.StopAll)
+	resolver := &fakeResolver{}
+	source := scriptedSource{script: []string{"fail", "deadair", "fail", "hold"}, n: &atomic.Int32{}, attempts: make(chan string, 8)}
+	tuning := deadAirTuning()
+	tuning.MaxRetries = 2
+	ch, release := attachWith(t, m, "health-no-alternate", source, tuning, resolver)
+	t.Cleanup(release)
+
+	for _, want := range []string{"fail", "deadair", "fail", "hold"} {
+		select {
+		case got := <-source.attempts:
+			if got != want {
+				t.Fatalf("attempt ran %q, want %q", got, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the %q attempt never ran (next-source asked %d times, state %s): a failure before the health monitor's stall was still counted after its failover found no alternate, so the failure after it exhausted the source", want, len(resolver.requests()), ch.State())
+		}
+	}
+	if n := len(resolver.requests()); n != 1 {
+		t.Errorf("next-source was asked %d times, want 1 (the health_monitor failover only)", n)
 	}
 }
