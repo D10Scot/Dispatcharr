@@ -12,8 +12,10 @@
 # exceeded -- and this file inherits the lesson rather than re-learning it.
 #
 # WHAT IS MEASURED. The packages `go list -deps .` reports from relay/ -- the
-# packages the SHIPPED BINARY LINKS: ten on a635190c, `drain` included, and
-# twelve since Phase 4a-1b linked relay/hls and relay/session.
+# packages the SHIPPED BINARY LINKS: ten on a635190c, `drain` included,
+# twelve since Phase 4a-1b linked relay/hls and relay/session, and fourteen
+# since observability O4 linked relay/telemetry and relay/procstat (the
+# `package_count=` and `packages=` keys below are authoritative).
 # relay/internal/relaytest (the Go
 # counterpart of apps/proxy/live_proxy/tests/harness/) and
 # relay/internal/credlint (a lint tool run with `go run`) are in the module and
@@ -159,17 +161,21 @@
 # statements. The cap is 687 + 6 = 693; the census maximum lands 2 under it
 # (rulings R52, R80).
 #
-# THE THRESHOLD. D7 requires >=80% on the live path, transferring to Go at
+# THE THRESHOLD. This paragraph and the table after it are a 2c-9 snapshot and
+# are HISTORY at the 589 floor: the current floor is the `missing=` key below,
+# and `statements=` and `percent=` are the last census's provenance (4a-3,
+# twelve packages). D7 requires >=80% on the live path, transferring to Go at
 # >=80%. The ceiling is statements - ceil(0.8 * statements) = 739; `missing`
-# is 589, so the margin is 150 statements and coverage at the floor is 84.06%.
+# was 589, so the margin was 150 statements and coverage at the floor 84.06%.
 # DOWN FROM 253 AT THE 2c-7 SEED (2c-8 added 740 linked statements carrying
 # 249 missing ones, a marginal coverage of 66.4% on its own additions).
 # Recorded because the next PR of that shape breaches the gate, and the right
 # time to know that is before it is written, not when CI says so.
 #
-# WHICH PACKAGES OWE THE SHORTFALL, and why this file names them. `missing` is
-# a MODULE TOTAL, so it cannot tell one package getting worse from another
-# getting better: a PR that adds well-covered code to one package can offset a
+# WHICH PACKAGES OWE THE SHORTFALL (at 2c-9, against the 589 then recorded),
+# and why this file names them. `missing` is a MODULE TOTAL, so it cannot tell
+# one package getting worse from another getting better: a PR that adds
+# well-covered code to one package can offset a
 # regression in another with this number unmoved and the gate green. D7's
 # stated purpose is catching a subtle regression, which is exactly the shape
 # that hides in a total. On this tree two packages are individually under 80%
@@ -257,16 +263,14 @@
 # scripts/check_floor_raise.sh (go-tests.yml) requires them and caps the new missing at
 # their sum. --gate and --write-floor ignore both and never hash them.
 shape=go-race-per-package/v1
-statements=7223
-missing=705
-percent=90.24
-measured=2026-09-29
+statements=7471
+missing=590
+percent=92.10
+measured=2026-12-04
 runs=12
-packages=40d4ba02d7d3
-package_count=12
-gomod=92baf312d30d
-raise_from=691
-raise_listed=14
+packages=837a5e4fdc67
+package_count=14
+gomod=a10c0ed0e263
 # PROVENANCE (Phase 4a-1d, R21/R34/R80 -- measured in CI at 9c5ba13b on
 # migration/phase4-4a1d-automatic-profile, 2026-09-29). `missing` below is the
 # WORST of 12 rounds of go-tests.yml (runs 36576424248 to 36585496303): the gate
@@ -291,3 +295,33 @@ raise_listed=14
 # (uncovered in all 12 rounds, by construction: nothing tests main). relay/
 # session/silence.go is 0 uncovered in every round. Additions: 652 statements
 # (638 net linked, plus the 14 of main.go's block), 97.9% covered.
+# PROVENANCE (observability O4, migration/relay-observability, 2026-11-12).
+# A SHAPE-ONLY re-baseline: main.go now links relay/telemetry and relay/procstat
+# (O2 added both unlinked), so packages= and package_count= (12 -> 14) move and
+# MISSING IS UNCHANGED at 705. One local --measure on darwin read 672 over 7,463
+# linked statements (91.00%); a local figure sets nothing, and CI's draw on this
+# branch decides whether R27's raise is needed at all. If a CI draw exceeds 705,
+# the R21/R27 census and a declared raise follow before merge.
+# PROVENANCE (re-measurement, 705 -> 590 -- measured in CI at aece2ca3 on
+# ci/go-coverage-floor-remeasure, 2026-12-04). A `missing` RE-MEASUREMENT, a
+# lowering: the 705 was the cap of the R21/R27 raises (#538, #546, #551) and
+# coverage has since improved. TWELVE counted rounds of go-tests.yml's own
+# Coverage gate (workflow_dispatch, sequential), run id and `this run missing=`
+# in order: 47223468522 590, 47224460800 588, 47225419758 589, 47226196683 588,
+# 47227850670 586, 47228765739 588, 47230588599 586, 47231327411 588,
+# 47232088161 587, 47232820213 586, 47233599753 589, 47234947877 588. Max 590
+# (round 1, held for the 11 rounds after it), min 586, spread 4, over 7,471
+# linked statements (92.10% at the floor). THREE further rounds are not counted:
+# 47227035295, 47229770892 and 47234306151 failed in "Build, vet and test", so
+# the Coverage gate was skipped and no figure exists. Each failed in
+# relay/httpapi on a load-dependent ordering race: TestAnFMP4ClientOnAnOutput
+# ProfileRunsTheTranscodeAndTheRemuxChained (profile_test.go:296, spawned 0
+# transcodes, want 1), TestAFailoverIsARootLinkedToTheTune (trace_test.go:663,
+# M4 empty) and TestEachTuneOutcomeAndItsStatus/media (trace_test.go:456, M3
+# 0). Main moved during the census, to c9cd9df0 (#720) and then 4a8c236d; later
+# single draws on those trees were all <= 590: 587 (#720 head 9e58467f, run
+# 47227904973), 588 (main at c9cd9df0, 47231669807), 588 (#721 029a4a21,
+# 47232909289), 586 (#721 head f888107d, 47235157024). 4a-3's raise_from=691 and
+# raise_listed=14 are removed, as 4a-1d removed 4a-1c's pair: this move raises
+# nothing, and check_floor_raise.sh reads them only on a rise. packages=,
+# package_count= and gomod= are unchanged.

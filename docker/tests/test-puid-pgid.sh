@@ -7,7 +7,7 @@
 # Prerequisites:
 #   - Docker Desktop (or Docker Engine) running
 #   - Internet access (pulls postgres:16, postgres:17, redis:latest,
-#     and the Dispatcharr release image for upgrade tests)
+#     and the upstream Dispatcharr release image for upgrade tests)
 #   - ~10-15 minutes for a full run (PG upgrade scenarios dominate)
 #
 # Usage:
@@ -1699,7 +1699,7 @@ test_pg_major_upgrade() {
     track_container "$name"
 
     # Create a PG 16 data cluster using the official postgres:16 image.
-    # This simulates an older Dispatcharr installation that used PG 16.
+    # This simulates an older Mino installation that used PG 16.
     # The postgres user in the official image has UID 999.
     log_info "Creating PG 16 data cluster..."
     if ! docker run --rm -v "${vol}:/data" --entrypoint bash postgres:16 -c '
@@ -2039,7 +2039,18 @@ fi
 # Build test image from local changes
 if [ "$SKIP_BUILD" = false ]; then
     section "Building test image from local changes"
-    if docker build -t "$IMAGE_NAME" -f docker/Dockerfile --build-arg REPO_OWNER=d10scot . ; then
+    # With GITHUB_REPOSITORY set, build on this repository's own
+    # <owner>/<name>:base, so a repository rename does not leave the suite on
+    # the old name's base. Otherwise pass only the owner, as before, and
+    # take docker/Dockerfile's default name.
+    build_args=(--build-arg REPO_OWNER=d10scot)
+    if [ -n "${GITHUB_REPOSITORY:-}" ]; then
+        build_args=(
+            --build-arg REPO_OWNER="$(dirname "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+            --build-arg REPO_NAME="$(basename "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+        )
+    fi
+    if docker build -t "$IMAGE_NAME" -f docker/Dockerfile "${build_args[@]}" . ; then
         log_pass "Test image built ($IMAGE_NAME)"
     else
         echo -e "${RED}Image build failed. Aborting.${NC}"

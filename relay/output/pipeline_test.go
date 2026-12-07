@@ -2,7 +2,6 @@ package output
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
@@ -10,15 +9,10 @@ import (
 	"github.com/D10Scot/Dispatcharr/relay/internal/relaytest"
 )
 
-// TestStandIn is this package's trampoline: the test binary re-executed with
-// RELAY_STANDIN=1 becomes the stand-in remux rather than running tests. One per
+// TestStandIn is this package's trampoline: the test binary re-executed
+// by relaytest.StandInCommand becomes the stand-in remux rather than running tests. One per
 // package that spawns it (relaytest/standin.go's own doc comment).
-func TestStandIn(_ *testing.T) {
-	if os.Getenv(relaytest.StandInEnv) != "1" {
-		return
-	}
-	os.Exit(relaytest.RunStandIn(relaytest.StandInArgs()))
-}
+func TestStandIn(_ *testing.T) { relaytest.Trampoline() }
 
 // standInRemux is a Remux that spawns this test binary instead of ffmpeg.
 //
@@ -28,7 +22,6 @@ func TestStandIn(_ *testing.T) {
 // runs a DIFFERENT command line.
 func standInRemux(t *testing.T, args ...string) Remux {
 	t.Helper()
-	t.Setenv(relaytest.StandInEnv, "1")
 	command, argv := relaytest.StandInCommand(args...)
 	return Remux{Command: command, Argv: argv, ArgvNoBSF: argv}
 }
@@ -101,7 +94,6 @@ func TestTheRemuxIsRestartedWithoutTheBitstreamFilterOnTheAacError(t *testing.T)
 	// The first generation writes the real error line and no fragments; the
 	// second writes fragments and no error. A relay that did not restart would
 	// leave the buffer empty forever, and a client would get an empty 200.
-	t.Setenv(relaytest.StandInEnv, "1")
 	command, failing := relaytest.StandInCommand("--fmp4-bsf-error", "--fmp4-exit")
 	_, working := relaytest.StandInCommand("--fmp4-fragments", "4", "--fmp4-interval", "0.01")
 

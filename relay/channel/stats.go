@@ -97,10 +97,16 @@ func (c *Channel) reportInfo(info ffmpeg.Info) {
 	}
 }
 
-// reportProgress applies one progress record's four values.
-func (c *Channel) reportProgress(p ffmpeg.Progress) {
+// reportProgress applies one progress record's four values, from a child
+// attached at source generation gen. It reports false, and applies nothing,
+// when the channel has switched since: the record is a superseded child's,
+// and its caller drops it whole (Channel.sourceGen).
+func (c *Channel) reportProgress(gen uint64, p ffmpeg.Progress) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if gen != c.sourceGen {
+		return false
+	}
 	if p.Speed != nil {
 		c.stats.FFmpegSpeed = rounded(*p.Speed, 3)
 	}
@@ -113,6 +119,7 @@ func (c *Channel) reportProgress(p ffmpeg.Progress) {
 	if p.OutputBitrateKbps != nil {
 		c.stats.FFmpegOutputBitrate = rounded(*p.OutputBitrateKbps, 1)
 	}
+	return true
 }
 
 // reportBuffering moves the channel into and out of the buffering state,
@@ -130,6 +137,32 @@ func (c *Channel) reportProgress(p ffmpeg.Progress) {
 func (c *Channel) reportBuffering(on bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.bufferingEdgeLocked(on)
+}
+
+// reportBufferingStarted is the stderr reader's entry edge, from a child
+// attached at source generation gen. It reports false, and writes nothing,
+// when the channel has switched since: the same gate as reportProgress, in
+// the same critical section as the write. The reader's record passed
+// reportProgress's gate in an EARLIER critical section, so a switch landing
+// between the two (an operator's Advance, whose clear runs under switchMu
+// and not under this reader's control) would otherwise be followed by this
+// write, putting the new source in buffering on the old child's word. The
+// answer is whether the generation is current, not whether the state
+// changed, so the caller's channel_buffering event is raised exactly when
+// it was before for a current record.
+func (c *Channel) reportBufferingStarted(gen uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if gen != c.sourceGen {
+		return false
+	}
+	c.bufferingEdgeLocked(true)
+	return true
+}
+
+// bufferingEdgeLocked is the one writer of both buffering edges, under mu.
+func (c *Channel) bufferingEdgeLocked(on bool) {
 	switch {
 	case on && (c.state == StateWaitingForClients || c.state == StateActive || c.state == StateInitializing):
 		c.state = StateBuffering

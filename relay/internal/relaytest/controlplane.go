@@ -1,6 +1,7 @@
 package relaytest
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -122,6 +123,11 @@ type ControlPlaneConfig struct {
 	// null, which is "no locked ffmpeg profile installed".
 	FFmpegProfile *ProfileConfig
 
+	// ChannelPK, when set, is the answer's channel_pk: the channel's numeric
+	// id, which the relay labels its telemetry by (observability D7, O3). Nil
+	// leaves the key out, the shape of a control plane older than O3.
+	ChannelPK *int
+
 	// UserAgent overrides the source's user_agent. Empty means
 	// "relaytest/1.0", the fixture's usual value; BlankUserAgent sends "".
 	UserAgent      string
@@ -230,6 +236,9 @@ type ControlPlane struct {
 	settings  map[string]any
 	status    int
 	delay     time.Duration
+	delayWake chan struct{}
+	closing   chan struct{}
+	closeOnce sync.Once
 	profiles  map[string]OutputProfileConfig
 	hasProfs  bool
 	hlsProf   *HLSProfileConfig
@@ -242,6 +251,11 @@ type ControlPlane struct {
 	holders     map[int][]string
 	nextCalls   int
 	releaseGate chan struct{}
+
+	// nextHold, when set, holds every failover next-source call until it
+	// closes, after signalling nextHeld (HoldFailovers).
+	nextHold chan struct{}
+	nextHeld chan struct{}
 }
 
 // AuthorizeDecision is what the fake answers POST
@@ -362,6 +376,12 @@ func (c *ControlPlane) SetDelay(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.delay = d
+	// Restoring the default cuts held answers short, so a test ending a slow
+	// phase does not wait out the sleep the phase was started with.
+	if d == 0 {
+		close(c.delayWake)
+		c.delayWake = make(chan struct{})
+	}
 }
 
 // RecordedRequest is one call the fake received, and when.
@@ -388,7 +408,7 @@ type RecordedEvent struct {
 
 // NewControlPlane starts a fake control plane. Register Close with t.Cleanup.
 func NewControlPlane(cfg ControlPlaneConfig) *ControlPlane {
-	c := &ControlPlane{}
+	c := &ControlPlane{delayWake: make(chan struct{}), closing: make(chan struct{})}
 	c.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body := make([]byte, 0)
 		if r.Body != nil {
@@ -415,13 +435,33 @@ func NewControlPlane(cfg ControlPlaneConfig) *ControlPlane {
 		})
 		forced := c.status
 		delay := c.delay
+		wake := c.delayWake
+		hold, held := c.nextHold, c.nextHeld
 		c.mu.Unlock()
+
+		if hold != nil && strings.HasSuffix(r.URL.Path, "/next-source") && bytes.Contains(body, []byte(`"reason":"failover"`)) {
+			select {
+			case held <- struct{}{}:
+			default:
+			}
+			select {
+			case <-hold:
+			case <-c.closing:
+			}
+		}
 
 		if delay == 0 {
 			delay = cfg.Delay
 		}
 		if delay > 0 {
-			time.Sleep(delay)
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-wake:
+				timer.Stop()
+			case <-c.closing:
+				timer.Stop()
+			}
 		}
 
 		switch {
@@ -617,6 +657,9 @@ func (c *ControlPlane) nextSourceAnswer(cfg ControlPlaneConfig, channelID string
 		"proxy_settings": settings,
 		"source":         nil,
 	}
+	if cfg.ChannelPK != nil {
+		answer["channel_pk"] = *cfg.ChannelPK
+	}
 	c.mu.Lock()
 	liveProfiles, overridden := c.profiles, c.hasProfs
 	liveHLS, hlsOverridden := c.hlsProf, c.hasHLS
@@ -730,7 +773,10 @@ func (c *ControlPlane) EventsOfType(typ string) []RecordedEvent {
 // Close stops the fake. A relay whose control plane has been closed sees a
 // transport failure on its next call, which is the other shape of
 // control.Unavailable beside SetStatus's 5xx.
-func (c *ControlPlane) Close() { c.server.Close() }
+func (c *ControlPlane) Close() {
+	c.closeOnce.Do(func() { close(c.closing) })
+	c.server.Close()
+}
 
 // writeAuthorize answers the dev fallback.
 func (c *ControlPlane) writeAuthorize(w http.ResponseWriter, cfg ControlPlaneConfig) {
@@ -855,6 +901,23 @@ func (c *ControlPlane) Holders(profile int) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]string(nil), c.holders[profile]...)
+}
+
+// HoldFailovers makes every LATER failover next-source call (reason
+// "failover"; a tune's own call is not held) wait, after it is recorded and
+// before it is answered, until the returned open is called. held receives
+// once per held call (buffered one deep, extra signals dropped), so a test
+// knows a failover is inside the control plane. open is idempotent;
+// register t.Cleanup(open) after building the rig.
+func (c *ControlPlane) HoldFailovers() (held <-chan struct{}, open func()) {
+	gate := make(chan struct{})
+	signal := make(chan struct{}, 1)
+	var once sync.Once
+	c.mu.Lock()
+	c.nextHold = gate
+	c.nextHeld = signal
+	c.mu.Unlock()
+	return signal, func() { once.Do(func() { close(gate) }) }
 }
 
 // HoldReleases makes every LATER release POST wait, after it is recorded and

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/D10Scot/Dispatcharr/relay/ffmpeg"
+	"github.com/D10Scot/Dispatcharr/relay/procstat"
 	"github.com/D10Scot/Dispatcharr/relay/redact"
 )
 
@@ -70,6 +71,11 @@ type TranscodeSource struct {
 	// tests written against it never armed, because the fields the tests
 	// set were not the fields the detector read.
 	channel *Channel
+	// gen is the channel's source generation this attempt runs under, set by
+	// runAttempt through setGeneration and read by this attempt's stderr
+	// reader to tell its own records from a superseded child's
+	// (Channel.sourceGen). Written before Run starts the reader.
+	gen uint64
 
 	mu    sync.Mutex
 	cause error
@@ -79,6 +85,10 @@ type TranscodeSource struct {
 // unexported and the interface it satisfies is package-private, so nothing
 // outside this package can point a source at a channel it does not run on.
 func (s *TranscodeSource) attach(c *Channel) { s.channel = c }
+
+// setGeneration is attachable's second method; runAttempt calls it under the
+// channel's mu, before Run.
+func (s *TranscodeSource) setGeneration(gen uint64) { s.gen = gen }
 
 func (s *TranscodeSource) chunkSize() int {
 	if s.ChunkSize > 0 {
@@ -184,6 +194,13 @@ func (s *TranscodeSource) Run(parent context.Context, sink io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("channel: starting the transcode process: %w", redact.Error(err))
 	}
+	// M8/M9 (observability D7): the source's process group, labelled with
+	// the channel's numeric id. proc.Wait below unregisters it.
+	pk := 0
+	if s.channel != nil {
+		pk = s.channel.pk
+	}
+	proc.Track(procstat.Labels{ChannelID: pk, Kind: procstat.KindSource})
 
 	var tuning Tuning
 	if s.channel != nil {
@@ -337,8 +354,14 @@ func (r *stderrReader) progress(line string) {
 	if !ok {
 		return
 	}
-	if s.channel != nil {
-		s.channel.reportProgress(p)
+	// A record from a child the channel has switched away from is dropped
+	// whole -- its stats, and its speed before the detector sees it. Without
+	// this, a sub-threshold record still in the old child's pipe after a
+	// switch re-reported buffering against the new source (a second
+	// channel_buffering, and a state the new source's Steady never clears),
+	// or timed the old detector out and failed the new source over.
+	if s.channel != nil && !s.channel.reportProgress(s.gen, p) {
+		return
 	}
 	if p.Speed == nil {
 		return
@@ -346,11 +369,17 @@ func (r *stderrReader) progress(line string) {
 	switch verdict := r.detector.Observe(*p.Speed); verdict {
 	case ffmpeg.Started:
 		// :1213-1226: the flag, the clock, a warning, the channel_buffering
-		// event and the state.
+		// event and the state. The state is written first here, behind the
+		// generation gate and in the same critical section: a switch can land
+		// between reportProgress's gate above and this write, and a record
+		// from the child it superseded must then neither set buffering on the
+		// new source nor raise channel_buffering against it.
+		if s.channel != nil && !s.channel.reportBufferingStarted(s.gen) {
+			return
+		}
 		s.log().Warn("buffering started", "channel", s.channelID(), "speed", *p.Speed, "threshold", r.detector.Threshold)
 		if s.channel != nil {
 			s.channel.emit("channel_buffering", map[string]any{"speed": *p.Speed})
-			s.channel.reportBuffering(true)
 		}
 	case ffmpeg.Continuing:
 		// :1232-1234 re-writes the BUFFERING state on every sample; the
@@ -361,17 +390,32 @@ func (r *stderrReader) progress(line string) {
 		// the channel has parked the new source and cancelled this attempt.
 		// On failure the channel stays buffering and the detector DEFERS:
 		// the next ask is one buffering_timeout away, not one progress
-		// record away as it was in Python (:1210, issue #302).
+		// record away as it was in Python (:1210, issue #302). The gate at
+		// the top of this method ran in an earlier critical section, so a
+		// switch can land between it and here; failoverFromBuffering
+		// re-checks this child's generation under switchMu and refuses,
+		// asking nothing, when the channel has moved on. This reader then
+		// returns quietly: no failure is logged and the detector is not
+		// deferred, because nothing failed -- its child is being replaced.
 		bufferingFor := r.detector.BufferingFor()
 		s.log().Error("buffering timeout reached", "channel", s.channelID(), "speed", *p.Speed, "buffering_for", bufferingFor.Round(100*time.Millisecond), "timeout", r.detector.Timeout)
-		if s.channel != nil && s.channel.failoverFromBuffering(bufferingFor) {
+		result := bufferingFailed
+		if s.channel != nil {
+			result = s.channel.failoverFromBuffering(s.gen, bufferingFor)
+		}
+		switch result {
+		case bufferingSuperseded:
+		case bufferingSwitched:
 			s.log().Info("switched to the next stream after a buffering timeout", "channel", s.channelID())
 			// :1185-1186, the successful-switch branch: buffering cleared
 			// and the clock forgotten. The process this reader belongs to
 			// is about to be killed, so the reset is for fidelity, not
-			// for the next record.
+			// for the next record: the switch moved the channel's source
+			// generation, and the gate at the top of this method drops
+			// every record this reader sees from now on. Neither stands in
+			// for the other.
 			r.detector.Reset()
-		} else {
+		case bufferingFailed:
 			s.log().Error("failed to switch to the next stream after a buffering timeout", "channel", s.channelID(), "retry_in", r.detector.Timeout)
 			r.detector.Defer()
 		}

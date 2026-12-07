@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -18,18 +19,12 @@ import (
 )
 
 // TestStandIn is this package's trampoline (relaytest/standin.go).
-func TestStandIn(_ *testing.T) {
-	if os.Getenv(relaytest.StandInEnv) != "1" {
-		return
-	}
-	os.Exit(relaytest.RunStandIn(relaytest.StandInArgs()))
-}
+func TestStandIn(_ *testing.T) { relaytest.Trampoline() }
 
 // standInSource is a TranscodeSource that spawns the stand-in with args. The
 // URL is a placeholder the UDP filter reads and nothing else does.
 func standInSource(t *testing.T, args ...string) *TranscodeSource {
 	t.Helper()
-	t.Setenv(relaytest.StandInEnv, "1")
 	command, argv := relaytest.StandInCommand(args...)
 	return &TranscodeSource{Command: command, Argv: argv, URL: "http://provider.invalid/live.ts", UserAgent: "test/1.0"}
 }
@@ -110,6 +105,7 @@ func waitFor(t *testing.T, what string, timeout time.Duration, cond func() bool)
 // 1870-1875, then the retry loop): three runs of the same asset, then the
 // source is exhausted and the channel ends in error.
 func TestATranscodeProcessesFd1ReachesTheRingInOrder(t *testing.T) {
+	t.Parallel()
 	path, payload := assetFile(t, 64)
 	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
 	t.Cleanup(m.StopAll)
@@ -157,6 +153,7 @@ func TestATranscodeProcessesFd1ReachesTheRingInOrder(t *testing.T) {
 // stats, rounded the way Python stores them. Expected values are read off
 // the corpus (the shape CAPTURE.md guarantees), never typed as digits.
 func TestParsedStderrReachesTheChannelsStats(t *testing.T) {
+	t.Parallel()
 	path, _ := assetFile(t, 8)
 	speeds := relaytest.CorpusSpeeds("normal")
 	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
@@ -201,6 +198,7 @@ func TestParsedStderrReachesTheChannelsStats(t *testing.T) {
 // overwrite the input's (input/manager.py:1041-1045, :1079-1082). Driven
 // with a corpus whose output video line differs from its input one.
 func TestOutputPhaseStreamLinesDoNotOverwriteTheInputs(t *testing.T) {
+	t.Parallel()
 	corpus := filepath.Join(t.TempDir(), "phases.stderr")
 	// Real ffmpeg 8.1.2 lines (the corpus preamble), with the OUTPUT video
 	// line's resolution changed to something a remux could never produce
@@ -243,6 +241,7 @@ func TestOutputPhaseStreamLinesDoNotOverwriteTheInputs(t *testing.T) {
 // the previous record's speed with the new state and fail for a reason
 // that is not the mechanism.
 func TestTheCapturedLeadIsNeverLabelledBufferingBeforeItCrosses(t *testing.T) {
+	t.Parallel()
 	speeds := relaytest.CorpusSpeeds("slow-trickle")
 	const threshold = 1.0
 	crossing := -1
@@ -332,6 +331,7 @@ func slowTrickleTail(t *testing.T) {
 // hard way: a clock taken after the first poll saw buffering reddened 2 in
 // 8 under -race.)
 func TestASustainedSubThresholdSpeedFailsTheChannelOver(t *testing.T) {
+	t.Parallel()
 	slowTrickleTail(t)
 	const apiMax = 10.0
 	path, _ := assetFile(t, 8)
@@ -391,6 +391,7 @@ func TestASustainedSubThresholdSpeedFailsTheChannelOver(t *testing.T) {
 // playing, slowly, on the source it has. Python's stderr thread never touched
 // the counter (input/manager.py:1134-1138), so this switched regardless.
 func TestABufferingFailoverIsRefusedOnceMaxStreamSwitchesIsSpent(t *testing.T) {
+	t.Parallel()
 	slowTrickleTail(t)
 	const apiMax = 10.0
 	path, _ := assetFile(t, 8)
@@ -438,6 +439,7 @@ func TestABufferingFailoverIsRefusedOnceMaxStreamSwitchesIsSpent(t *testing.T) {
 // does not. The alternate replays the same slow capture, so it buffers too;
 // the resolver holds a second answer, so only the bound can stop the ask.
 func TestABufferingFailoverCountsAgainstMaxStreamSwitches(t *testing.T) {
+	t.Parallel()
 	slowTrickleTail(t)
 	const apiMax = 10.0
 	path, _ := assetFile(t, 8)
@@ -485,6 +487,7 @@ func TestABufferingFailoverCountsAgainstMaxStreamSwitches(t *testing.T) {
 // every pass with a record above the threshold, end the buffering and
 // restart the clock, and "still buffering" could not be asserted at all.
 func TestABufferingTimeoutWithNoAlternateAsksOncePerTimeoutNotOnEveryRecord(t *testing.T) {
+	t.Parallel()
 	slowTrickleTail(t)
 	const apiMax = 10.0
 	const timeout = time.Second
@@ -534,6 +537,7 @@ func TestABufferingTimeoutWithNoAlternateAsksOncePerTimeoutNotOnEveryRecord(t *t
 // capture with the threshold at the API maximum, above every record; before
 // the fix the frame= gate dropped every record and the state never moved.
 func TestAnFFmpeg6StreamCopyArmsTheBufferingDetector(t *testing.T) {
+	t.Parallel()
 	const apiMax = 10.0
 	path, _ := assetFile(t, 8)
 	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
@@ -552,6 +556,7 @@ func TestAnFFmpeg6StreamCopyArmsTheBufferingDetector(t *testing.T) {
 // between 0.1 and 10, first with the threshold above them (buffering from
 // record one) and then a second source with the threshold below them.
 func TestBufferingEndsWhenTheSpeedRecovers(t *testing.T) {
+	t.Parallel()
 	speeds := relaytest.CorpusSpeeds("normal")
 	// A detector run entirely at the channel level: its Observe is unit
 	// tested in package ffmpeg, so this asserts only the state edge.
@@ -598,6 +603,7 @@ func TestBufferingEndsWhenTheSpeedRecovers(t *testing.T) {
 // asserted PRESENT so the pass is redaction, not a log that dropped the
 // line.
 func TestAProviderURLInStderrNeverReachesTheLog(t *testing.T) {
+	t.Parallel()
 	const secretURL = "http://provider.example:8080/live/subscriber/hunter2/9.ts?token=s3cr3t"
 	path, _ := assetFile(t, 8)
 	logs := &captureLog{}
@@ -627,6 +633,7 @@ func TestAProviderURLInStderrNeverReachesTheLog(t *testing.T) {
 // A command that cannot be found ends the channel in error with a message
 // that names the executable and nothing from argv.
 func TestAMissingCommandFailsTheChannelWithoutEchoingArgv(t *testing.T) {
+	t.Parallel()
 	logs := &captureLog{}
 	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Log: logs.logger()})
 	t.Cleanup(m.StopAll)
@@ -650,6 +657,7 @@ func TestAMissingCommandFailsTheChannelWithoutEchoingArgv(t *testing.T) {
 // case, is dropped together with its partner; on any other upstream nothing
 // is.
 func TestTheUDPFilterDropsUserAgentArgumentsWithTheirFlags(t *testing.T) {
+	t.Parallel()
 	argv := []string{"-user_agent", "VLC/3.0.20", "-headers", "User-Agent: VLC/3.0.20", "-i", "udp://239.0.0.1:1234", "-c", "copy", "-f", "mpegts", "pipe:1"}
 	udp := &TranscodeSource{Argv: argv, URL: "udp://239.0.0.1:1234", UserAgent: "VLC/3.0.20"}
 	// "-headers" GOES WITH ITS VALUE (issue #296). Python dropped the value
@@ -673,6 +681,7 @@ func TestTheUDPFilterDropsUserAgentArgumentsWithTheirFlags(t *testing.T) {
 // dropped FLAG takes its value: `-user_agent` with an empty user agent
 // substituted leaves no stray "" behind.
 func TestTheUDPFilterLeavesNoDanglingFlag(t *testing.T) {
+	t.Parallel()
 	const url = "udp://239.0.0.1:1234"
 	streamlink := &TranscodeSource{
 		Argv: []string{url, "--http-header", "User-Agent=VLC/3.0.20", "best", "--stdout"},
@@ -703,6 +712,7 @@ func TestTheUDPFilterLeavesNoDanglingFlag(t *testing.T) {
 // the stand-in echoes what it was given, and the log carries it. No URL in
 // this argv, so nothing is redacted and the comparison is exact.
 func TestTheBuiltArgvIsSpawnedVerbatim(t *testing.T) {
+	t.Parallel()
 	path, _ := assetFile(t, 8)
 	logs := &captureLog{}
 	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Log: logs.logger()})
@@ -722,6 +732,7 @@ func TestTheBuiltArgvIsSpawnedVerbatim(t *testing.T) {
 // A non-zero exit reaches the channel as an error carrying the child's own
 // code (input/manager.py's returncode).
 func TestANonZeroExitPutsTheChannelInError(t *testing.T) {
+	t.Parallel()
 	path, _ := assetFile(t, 8)
 	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
 	t.Cleanup(m.StopAll)
@@ -759,7 +770,6 @@ func TestAVLCInputFailureEndsTheSource(t *testing.T) {
 	path, _ := assetFile(t, 8)
 	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
 	t.Cleanup(m.StopAll)
-	t.Setenv(relaytest.StandInEnv, "1")
 	_, argv := relaytest.StandInCommand("-i", path, "--dead-air-after-bytes", "1504", "--stderr-corpus", corpus, "--stderr-interval", "0")
 	src := &TranscodeSource{Command: "vlc", Argv: argv, URL: "http://provider.invalid/live.ts", UserAgent: "x"}
 	ch, release := attachTranscode(t, m, "vlc", src, transcodeTuning(1.0, 15*time.Second))
@@ -777,6 +787,7 @@ func TestAVLCInputFailureEndsTheSource(t *testing.T) {
 // Cancelling the channel (a stop) kills the child and reports the
 // cancellation, not the SIGKILL's exit status.
 func TestStoppingTheChannelKillsTheChild(t *testing.T) {
+	t.Parallel()
 	path, _ := assetFile(t, 8)
 	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
 	src := standInSource(t, "-i", path, "--dead-air-after-bytes", "1504", "--ignore-sigterm")
@@ -813,6 +824,7 @@ func deref(v any) any {
 
 // Global Constraint 8's ratchet for the one default this source carries.
 func TestTranscodeSourceDefaultsMatchPython(t *testing.T) {
+	t.Parallel()
 	var s TranscodeSource
 	if got := s.chunkSize(); got != 8192 {
 		t.Errorf("chunkSize() = %d, want 8192 (apps/proxy/config.py:7's CHUNK_SIZE, input/manager.py:1843)", got)
@@ -823,3 +835,284 @@ func TestTranscodeSourceDefaultsMatchPython(t *testing.T) {
 }
 
 var _ = context.Background
+
+// staleRecord is one progress record off the slow-trickle capture, with the
+// speed swapped for the one the test needs.
+func staleRecord(speed string) string {
+	return "frame=  143 fps=142 q=-1.0 size=     327KiB time=00:00:05.50 bitrate= 487.3kbits/s speed=" + speed + " elapsed=0:00:01.01"
+}
+
+// staleReaderChannel is a running channel on a flowing primary (stream 1)
+// with a resolver holding `answers`, plus a stderr reader for a transcode
+// child attached to it the way runAttempt attaches one, driven line by line
+// on the test goroutine against an injected clock. No process is spawned:
+// the subject is what the reader does with a record that arrives AFTER its
+// child was superseded, and with a real child whether such a record is
+// still in the pipe when the SIGKILL lands is a matter of scheduling.
+func staleReaderChannel(t *testing.T, id string, answers []Resolved) (*Channel, *stderrReader, *time.Time, *eventLog, *fakeResolver) {
+	t.Helper()
+	events := &eventLog{}
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400, Events: events})
+	t.Cleanup(m.StopAll)
+	resolver := &fakeResolver{answers: answers}
+	ch, release := attachWith(t, m, id, flowingSource{}, transcodeTuning(1.0, time.Second), resolver)
+	t.Cleanup(release)
+	waitFor(t, "the channel to go active", 10*time.Second, func() bool { return ch.State() == StateActive })
+
+	now := time.Unix(1_700_000_000, 0)
+	src := &TranscodeSource{Command: "ffmpeg", URL: "http://provider.invalid/primary.ts"}
+	src.attach(ch)
+	reader := &stderrReader{source: src, cancel: func() {}, tool: ffmpeg.ToolFFmpeg, toolKnown: true,
+		detector: ffmpeg.Detector{Threshold: 1.0, Timeout: time.Second, Now: func() time.Time { return now }}}
+	return ch, reader, &now, events, resolver
+}
+
+// A STALE PROGRESS RECORD FROM THE SUPERSEDED CHILD MUST NOT PUT THE CHANNEL
+// BACK INTO BUFFERING. The reader's own buffering timeout switches the
+// channel to stream 2 and clears buffering; the old child is being killed,
+// but every record already in its stderr pipe is still read, because Run
+// waits for its reader before it returns. A sub-threshold one among them
+// used to land on the freshly reset detector as a NEW "buffering started":
+// a second channel_buffering event and the state back to buffering, against
+// a source that never buffered -- and a new source that stays at speed
+// reports Steady, never Ended, so nothing would take the state back. This is
+// the mechanism #616's review identified for
+// TestASustainedSubThresholdSpeedFailsTheChannelOver's flakiness under
+// parallel load; the flake itself was not reproduced on the base, so it is
+// the mechanism, not a measured cause.
+func TestAStaleProgressRecordFromASupersededChildDoesNotReportBufferingAfterTheSwitch(t *testing.T) {
+	t.Parallel()
+	ch, reader, now, events, resolver := staleReaderChannel(t, "stale-1", []Resolved{{
+		Source: flowingSource{},
+		Info:   SourceInfo{URL: "http://provider.invalid/alternate.ts", StreamID: 2, M3UProfileID: 1},
+	}})
+
+	reader.line(staleRecord("0.5x"))
+	if ch.State() != StateBuffering {
+		t.Fatalf("state = %s after a sub-threshold record, want buffering", ch.State())
+	}
+	*now = now.Add(2 * time.Second)
+	reader.line(staleRecord("0.6x"))
+	if ch.Source().StreamID != 2 || ch.State() != StateActive {
+		t.Fatalf("the buffering timeout left stream %d in state %s, want stream 2 active", ch.Source().StreamID, ch.State())
+	}
+
+	// The old child's next record, still in its pipe after the switch.
+	reader.line(staleRecord("0.4x"))
+	if got := ch.State(); got != StateActive {
+		t.Fatalf("state = %s after a stale record from the superseded child: its sub-threshold speed re-reported buffering against the new source", got)
+	}
+	if n := len(events.of("channel_buffering")); n != 1 {
+		t.Fatalf("channel_buffering raised %d times, want 1: a stale record from the superseded child raised it again after the switch", n)
+	}
+	if speed := ch.Stats().FFmpegSpeed; speed == nil || *speed != 0.6 {
+		t.Fatalf("ffmpeg_speed = %v, want 0.6: a stale record from the superseded child overwrote the stats after the switch", deref(speed))
+	}
+	// And a stale record back at speed is dropped too, rather than ending a
+	// buffering state the new source may have entered on its own.
+	reader.line(staleRecord("1.5x"))
+	if speed := ch.Stats().FFmpegSpeed; speed == nil || *speed != 0.6 {
+		t.Fatalf("ffmpeg_speed = %v, want 0.6: a stale at-speed record from the superseded child overwrote the stats", deref(speed))
+	}
+	if n := len(events.of("channel_failover")); n != 1 {
+		t.Fatalf("channel_failover raised %d times, want 1", n)
+	}
+	if n := len(resolver.requests()); n != 1 {
+		t.Fatalf("the resolver was asked %d times, want 1", n)
+	}
+}
+
+// The operator's half: an Advance supersedes a child that was already
+// buffering, and that child's next sub-threshold record, past the timeout,
+// used to time the OLD detector out and fail the channel over -- away from
+// the stream the operator had just chosen, asking the control plane on
+// behalf of a process that no longer feeds the channel.
+func TestAStaleProgressRecordFromASupersededChildCannotFailTheOperatorsChoiceOver(t *testing.T) {
+	t.Parallel()
+	ch, reader, now, events, resolver := staleReaderChannel(t, "stale-2", []Resolved{{
+		Source: flowingSource{},
+		Info:   SourceInfo{URL: "http://provider.invalid/third.ts", StreamID: 3, M3UProfileID: 1},
+	}})
+
+	reader.line(staleRecord("0.5x"))
+	if ch.State() != StateBuffering {
+		t.Fatalf("state = %s after a sub-threshold record, want buffering", ch.State())
+	}
+	if !ch.Advance(Resolved{
+		Source: flowingSource{},
+		Info:   SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1},
+	}, false) {
+		t.Fatal("the operator's switch was refused")
+	}
+
+	*now = now.Add(2 * time.Second)
+	reader.line(staleRecord("0.4x"))
+	if n := len(resolver.requests()); n != 0 {
+		t.Fatalf("the resolver was asked %d times: a stale record from the superseded child timed its detector out and failed the channel over", n)
+	}
+	if got := ch.Source().StreamID; got != 2 {
+		t.Fatalf("the channel is on stream %d, want the operator's stream 2: a stale record from the superseded child failed it over", got)
+	}
+	if n := len(events.of("channel_failover")); n != 0 {
+		t.Fatalf("channel_failover raised %d times, want 0", n)
+	}
+}
+
+// AN OPERATOR ADVANCE MUST TAKE THE CHANNEL OUT OF BUFFERING. The buffering
+// failover clears the state after its switch; Advance did not, so the channel
+// stayed `buffering` on the operator's new stream, and since a source at speed
+// reports Steady, never Ended, nothing ever cleared it.
+func TestAnOperatorAdvanceWhileBufferingClearsTheBufferingState(t *testing.T) {
+	t.Parallel()
+	ch, reader, _, events, _ := staleReaderChannel(t, "advance-buffering", nil)
+
+	reader.line(staleRecord("0.5x"))
+	if ch.State() != StateBuffering {
+		t.Fatalf("state = %s after a sub-threshold record, want buffering", ch.State())
+	}
+	if !ch.Advance(Resolved{
+		Source: flowingSource{},
+		Info:   SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1},
+	}, false) {
+		t.Fatal("the operator's switch was refused")
+	}
+	if got := ch.State(); got != StateActive {
+		t.Fatalf("state = %s after the operator's switch, want active: the channel stayed buffering on the new stream", got)
+	}
+	if n := len(events.of("channel_buffering")); n != 1 {
+		t.Fatalf("channel_buffering raised %d times, want 1: the operator's switch raised channel_buffering again", n)
+	}
+}
+
+// heldTranscode is a TranscodeSource whose Run spawns nothing: it hands the
+// test the attempt's context and holds until that context is done, so the
+// test can drive the source's stderr reader itself and see whether the
+// attempt was cancelled. onAttach, when set, runs after the channel is
+// attached -- inside runAttempt, before the attempt is published.
+type heldTranscode struct {
+	*TranscodeSource
+	onAttach func(*Channel)
+	started  chan context.Context
+}
+
+func newHeldTranscode(onAttach func(*Channel)) heldTranscode {
+	return heldTranscode{
+		TranscodeSource: &TranscodeSource{Command: "ffmpeg", URL: "http://provider.invalid/held.ts"},
+		onAttach:        onAttach,
+		started:         make(chan context.Context, 1),
+	}
+}
+
+func (s heldTranscode) attach(c *Channel) {
+	s.TranscodeSource.attach(c)
+	if s.onAttach != nil {
+		s.onAttach(c)
+	}
+}
+
+func (s heldTranscode) Run(ctx context.Context, _ io.Writer) error {
+	s.started <- ctx
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// reader is a stderr reader for the held source, as Run would build one.
+func (s heldTranscode) reader() *stderrReader {
+	return &stderrReader{source: s.TranscodeSource, cancel: func() {}, tool: ffmpeg.ToolFFmpeg, toolKnown: true,
+		detector: ffmpeg.Detector{Threshold: 1.0, Timeout: time.Second}}
+}
+
+func (s heldTranscode) awaitRun(t *testing.T) context.Context {
+	t.Helper()
+	select {
+	case ctx := <-s.started:
+		return ctx
+	case <-time.After(10 * time.Second):
+		t.Fatal("the held source never ran")
+		return nil
+	}
+}
+
+// A RUNNING SOURCE THAT HAS NOT BEEN CANCELLED NEVER CARRIES A STALE SOURCE
+// GENERATION. An operator's Advance that lands as an attempt starts -- after
+// the source is attached, before the attempt's cancel is published -- finds
+// nothing to cancel. The source it superseded used to run on (follow-up (c)
+// of the stale-progress fix) and was pinned to be still heard; since the
+// publication checks for a parked source, it never runs at all, and the
+// source that does run is the operator's, under the generation the switch
+// moved to. A generation read at attach time, before the Advance moved it,
+// dropped every record of a source left running: stats frozen and buffering
+// detection off for as long as it lived.
+func TestARunningUncancelledSourceNeverCarriesAStaleSourceGeneration(t *testing.T) {
+	t.Parallel()
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
+	t.Cleanup(m.StopAll)
+	var once sync.Once
+	operator := newHeldTranscode(nil)
+	held := newHeldTranscode(func(c *Channel) {
+		once.Do(func() {
+			if !c.Advance(Resolved{
+				Source: operator,
+				Info:   SourceInfo{URL: "http://provider.invalid/operator.ts", StreamID: 2, M3UProfileID: 1},
+			}, false) {
+				t.Error("the operator's switch was refused")
+			}
+		})
+	})
+	ch, release := attachWith(t, m, "gen-window", held, transcodeTuning(1.0, time.Second), &fakeResolver{})
+	t.Cleanup(release)
+
+	var ctx context.Context
+	select {
+	case superseded := <-held.started:
+		if superseded.Err() == nil {
+			t.Fatal("the source the Advance superseded ran un-cancelled: the Advance landed between attach and the cancel's publication, and runAttempt ran the old source rather than seeing the parked one")
+		}
+		ctx = operator.awaitRun(t)
+	case ctx = <-operator.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("neither source ran after the operator's switch")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("the operator's source was cancelled at once: %v", ctx.Err())
+	}
+	operator.reader().line(staleRecord("0.5x"))
+	if speed := ch.Stats().FFmpegSpeed; speed == nil || *speed != 0.5 {
+		t.Fatalf("ffmpeg_speed = %v, want 0.5: the operator's running source carries a stale source generation and its record was dropped", deref(speed))
+	}
+	if got := ch.State(); got != StateBuffering {
+		t.Fatalf("state = %s, want buffering: the operator's running source's sub-threshold record was not acted on (stale source generation)", got)
+	}
+}
+
+// The inverse of the stale-record pins: a source started AFTER a switch runs
+// under the new source generation, so its own records are applied. A source
+// left on the generation before the switch would have every record dropped
+// and buffering detection switched off for every source after the first.
+func TestASourceStartedAfterASwitchHasItsProgressRecordsApplied(t *testing.T) {
+	t.Parallel()
+	m := NewManager(ManagerConfig{BudgetBytes: buffer.TSPacketSize * 400})
+	t.Cleanup(m.StopAll)
+	ch, release := attachWith(t, m, "gen-after", flowingSource{}, transcodeTuning(1.0, time.Second), &fakeResolver{})
+	t.Cleanup(release)
+	waitFor(t, "the channel to go active", 10*time.Second, func() bool { return ch.State() == StateActive })
+
+	held := newHeldTranscode(nil)
+	if !ch.Advance(Resolved{
+		Source: held,
+		Info:   SourceInfo{URL: "http://provider.invalid/held.ts", StreamID: 2, M3UProfileID: 1},
+	}, false) {
+		t.Fatal("the switch was refused")
+	}
+	if ctx := held.awaitRun(t); ctx.Err() != nil {
+		t.Fatalf("the source started after the switch was cancelled at once: %v", ctx.Err())
+	}
+
+	held.reader().line(staleRecord("0.5x"))
+	if speed := ch.Stats().FFmpegSpeed; speed == nil || *speed != 0.5 {
+		t.Fatalf("ffmpeg_speed = %v, want 0.5: the source started after the switch did not get the new source generation, so its own record was dropped as a superseded child's", deref(speed))
+	}
+	if got := ch.State(); got != StateBuffering {
+		t.Fatalf("state = %s, want buffering: the source started after the switch did not get the new source generation, so its sub-threshold record was dropped", got)
+	}
+}

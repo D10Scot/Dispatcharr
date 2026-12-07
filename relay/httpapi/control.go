@@ -10,6 +10,7 @@ import (
 	"github.com/D10Scot/Dispatcharr/relay/control"
 	"github.com/D10Scot/Dispatcharr/relay/redact"
 	"github.com/D10Scot/Dispatcharr/relay/session"
+	"github.com/D10Scot/Dispatcharr/relay/telemetry"
 )
 
 // controlLog and controlClock are the two nil-defaults every control handler
@@ -259,18 +260,21 @@ func AdvanceHandler(deps ControlDeps) http.HandlerFunc {
 
 		ch := deps.Channels.Get(id)
 		if ch == nil {
-			// :477-482's not-found branch. Its diagnostics carry
-			// in_local_managers, in_local_buffers and a Redis key list; the
-			// first two are false here for the same reason they are false
-			// there, and the third names a scan there is no Redis for.
-			writeJSON(w, log, advancePayload{
-				Status:  "error",
-				Message: "Channel not found",
-				Diagnostics: map[string]any{
-					"in_local_managers": false,
-					"in_local_buffers":  false,
-				},
-			})
+			// :477-482's not-found branch.
+			writeChannelNotFound(w, log)
+			return
+		}
+		if ch.Ended() {
+			// A channel whose run loop has ended answers the same: it stays
+			// in the map until its last client leaves, but it has no manager
+			// to switch, and Advance would refuse. Checked before building
+			// a source, which an ended channel would only throw away (and
+			// which, for an unbuildable profile, would answer "Stream switch
+			// failed" instead). One that ends after this check -- an Advance
+			// queued on switchMu behind a failover that finds nothing is the
+			// usual way -- is caught after Advance, with the same span,
+			// record and answer (refuseEnded).
+			refuseEnded(r, w, log, ch, id)
 			return
 		}
 
@@ -305,7 +309,34 @@ func AdvanceHandler(deps ControlDeps) http.HandlerFunc {
 			return
 		}
 
+		// relay.stream_switch (observability D11), owned here because this
+		// is the one place holding both the request's context -- Django's
+		// requests client span, adopted by RequireInternal -- and the
+		// channel, whose publishing tune it links to. Advance itself is
+		// unchanged.
+		_, span := telemetry.StartStreamSwitch(r.Context(), ch.TuneRef())
+		if ch.PK() > 0 {
+			span.SetChannelID(ch.PK())
+		}
 		applied := ch.Advance(channel.Resolved{Source: source, Info: infoFrom(candidate)}, req.ResetTried)
+		// switchingEnded never goes back to false, so a refusal for an ended
+		// channel is always visible here: the Advance waited on switchMu
+		// behind a run-loop failover, and the loop gave up first.
+		ended := !applied && ch.Ended()
+		switch {
+		case applied:
+			span.SetOutcome(telemetry.OutcomeApplied)
+		case ended:
+			span.SetOutcome(telemetry.OutcomeRefused)
+		default:
+			span.SetOutcome(telemetry.OutcomeUnchanged)
+		}
+		span.End()
+		if ended {
+			logEndedRefusal(log, id)
+			writeChannelNotFound(w, log)
+			return
+		}
 		// change_stream_url reports SUCCESS for an unchanged URL even though
 		// update_url returned False: ":487-490 -- update_url() returns False
 		// for same URL; still success so metadata refreshes". The relay has
@@ -322,6 +353,43 @@ func AdvanceHandler(deps ControlDeps) http.HandlerFunc {
 			MetadataUpdated: &updated,
 		})
 	}
+}
+
+// refuseEnded answers an advance for a channel already ended when the
+// request arrives exactly as AdvanceHandler answers one that ends while its
+// Advance waits: a relay.stream_switch span ending refused, the same Info
+// record, and the not-found answer. No source is built and Advance is not
+// called.
+func refuseEnded(r *http.Request, w http.ResponseWriter, log *slog.Logger, ch *channel.Channel, id string) {
+	_, span := telemetry.StartStreamSwitch(r.Context(), ch.TuneRef())
+	if ch.PK() > 0 {
+		span.SetChannelID(ch.PK())
+	}
+	span.SetOutcome(telemetry.OutcomeRefused)
+	span.End()
+	logEndedRefusal(log, id)
+	writeChannelNotFound(w, log)
+}
+
+// logEndedRefusal is the one record both refusal paths log.
+func logEndedRefusal(log *slog.Logger, id string) {
+	log.Info("the operator switch was refused: the channel ended", "channel", id)
+}
+
+// writeChannelNotFound is change_stream_url's not-found answer
+// (channel_service.py:477-482). Its diagnostics carry in_local_managers,
+// in_local_buffers and a Redis key list; the first two are false here for
+// the same reason they are false there, and the third names a scan there is
+// no Redis for.
+func writeChannelNotFound(w http.ResponseWriter, log *slog.Logger) {
+	writeJSON(w, log, advancePayload{
+		Status:  "error",
+		Message: "Channel not found",
+		Diagnostics: map[string]any{
+			"in_local_managers": false,
+			"in_local_buffers":  false,
+		},
+	})
 }
 
 // advanceSource rebuilds the control.Source shape the tune path already knows

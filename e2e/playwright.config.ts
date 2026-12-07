@@ -413,5 +413,69 @@ export default defineConfig({
       timeout: 900_000,
       retries: 0,
     },
+    {
+      // The `sso` project's own bootstrap (SSO spec PR S5). Never the shared
+      // `bootstrap`: that one writes `tokens.json` for the shared stack, and
+      // `sso` runs only against a scoped stack of its own (`tests/sso/scope.ts`).
+      // `retries: 0` because a retry could spend a second password login, and
+      // the whole `sso` run's budget is 3 (`e2e/README.md`, "The sso project").
+      name: 'sso-setup',
+      testDir: './tests/sso',
+      testMatch: /sso\.setup\.ts$/,
+      // One throttle window (`MAX_LOGIN_WAIT_MS`) on top of a cold
+      // `ensureSuperuser`.
+      timeout: MAX_LOGIN_WAIT_MS + 60_000,
+      retries: 0,
+    },
+    {
+      // Sign-in through a fake OpenID provider, and the password-login toggle
+      // with its break-glass recovery (SSO spec PR S5). Turning password login
+      // off is instance-wide, so this runs only against a scoped stack of its
+      // own: every spec's first act is `assertScopedStack()`. No storageState:
+      // each test signs in through the browser, and the API half uses the
+      // pair `sso-setup` wrote (`tests/sso/fixtures.ts`).
+      //
+      // One worker and no parallelism, so no two password requests overlap,
+      // and 180s, which allows the break-glass spec's positive probe one 60s
+      // throttle window. `retries: 0`: a retry would re-send the password-off
+      // probe and the recovered login, past the 3-a-run budget.
+      name: 'sso',
+      testDir: './tests/sso',
+      testMatch: /\.spec\.ts$/,
+      // `tests/sso/faults/` is the `sso-faults` project's: its requests do not fit
+      // beside these in one `oidc` throttle window (`tests/sso/budget.ts`).
+      testIgnore: /\/faults\//,
+      dependencies: ['sso-setup'],
+      workers: 1,
+      fullyParallel: false,
+      timeout: 180_000,
+      retries: 0,
+    },
+    {
+      // `sso-setup` again, for the `sso-faults` project's own scoped stack: the same
+      // file, writing its pair to `sso-faults-tokens.json` (`ssoTokensFile`), so the
+      // two projects never read each other's stack's pair.
+      name: 'sso-faults-setup',
+      testDir: './tests/sso',
+      testMatch: /sso\.setup\.ts$/,
+      timeout: MAX_LOGIN_WAIT_MS + 60_000,
+      retries: 0,
+    },
+    {
+      // Each ID-token fault the fake OP can inject, refused through the browser.
+      // Separate from `sso` only because of Mino's `oidc` throttle (20 a minute per
+      // client IP): this project spends 19 a run and `sso` 8, so the two cannot share
+      // one stack's window. Its own scoped stack, like `sso` (`assertScopedStack()`),
+      // and no password request beyond its setup. `retries: 0`: a retry spends the
+      // budget again.
+      name: 'sso-faults',
+      testDir: './tests/sso/faults',
+      testMatch: /\.spec\.ts$/,
+      dependencies: ['sso-faults-setup'],
+      workers: 1,
+      fullyParallel: false,
+      timeout: 120_000,
+      retries: 0,
+    },
   ],
 });

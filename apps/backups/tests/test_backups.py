@@ -11,6 +11,7 @@ from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.backups import services
+from apps.backups.tasks import restore_backup_task
 
 User = get_user_model()
 
@@ -242,6 +243,53 @@ class BackupServicesTestCase(TestCase):
             services.delete_backup("nonexistent-backup.zip")
 
     @patch('apps.backups.services.get_backup_dir')
+    def test_delete_backup_rejects_path_outside_backup_dir(self, mock_get_backup_dir):
+        """The service refuses a traversal name itself, whatever the caller checked"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        backup_dir.mkdir()
+        mock_get_backup_dir.return_value = backup_dir
+        (backup_dir / "sub").mkdir()
+        victim = Path(self.temp_backup_dir) / "victim.zip"
+
+        for name in ("../victim.zip", str(victim), "sub/../../victim.zip", "..", ".", ""):
+            with self.subTest(name=name):
+                # Fresh victim per subtest: a failing guard in one must not
+                # change what the next one observes.
+                victim.write_text("not a backup")
+                with self.assertRaises(ValueError):
+                    services.delete_backup(name)
+                self.assertTrue(victim.exists())
+
+    @patch('apps.backups.services.get_backup_dir')
+    def test_delete_backup_rejects_name_with_directory_component(self, mock_get_backup_dir):
+        """A name with a directory component is rejected even when it stays inside the backup dir"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        (backup_dir / "sub").mkdir(parents=True)
+        mock_get_backup_dir.return_value = backup_dir
+        inner = backup_dir / "sub" / "inner.zip"
+        inner.write_text("not a backup")
+
+        with self.assertRaises(ValueError):
+            services.delete_backup("sub/inner.zip")
+        self.assertTrue(inner.exists())
+
+    @patch('apps.backups.services.get_backup_dir')
+    def test_delete_backup_symlink_removes_link_not_target(self, mock_get_backup_dir):
+        """Deleting a symlink in the backup dir removes the link, never its target"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        backup_dir.mkdir()
+        mock_get_backup_dir.return_value = backup_dir
+        victim = Path(self.temp_backup_dir) / "victim.zip"
+        victim.write_text("not a backup")
+        link = backup_dir / "link.zip"
+        link.symlink_to(victim)
+
+        services.delete_backup("link.zip")
+
+        self.assertFalse(link.is_symlink())
+        self.assertTrue(victim.exists())
+
+    @patch('apps.backups.services.get_backup_dir')
     @patch('apps.backups.services._is_postgresql')
     @patch('apps.backups.services._restore_postgresql')
     def test_restore_backup_postgresql(self, mock_restore_pg, mock_is_pg, mock_get_backup_dir):
@@ -382,6 +430,75 @@ class BackupAPITestCase(TestCase):
         import shutil
         if Path(self.temp_backup_dir).exists():
             shutil.rmtree(self.temp_backup_dir)
+
+    @patch('apps.backups.services.get_backup_dir')
+    def test_download_token_rejects_dot_filename(self, mock_get_backup_dir):
+        """'.' passes the view's substring check; the service refuses it, so no token is issued for the directory itself"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        backup_dir.mkdir()
+        mock_get_backup_dir.return_value = backup_dir
+
+        response = self.client.get(
+            '/api/backups/./download-token/',
+            HTTP_AUTHORIZATION=self.get_auth_header(self.admin_user),
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn('token', getattr(response, 'data', {}) or {})
+
+    @patch('apps.backups.services.get_backup_dir')
+    def test_download_backup_rejects_dot_filename(self, mock_get_backup_dir):
+        """'.' passes the view's substring check; the service refuses it, so the directory itself is never served"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        backup_dir.mkdir()
+        mock_get_backup_dir.return_value = backup_dir
+
+        response = self.client.get(
+            '/api/backups/./download/',
+            HTTP_AUTHORIZATION=self.get_auth_header(self.admin_user),
+        )
+
+        self.assertEqual(response.status_code, 404)
+        # The detail names the guard that fired: without the service check the
+        # directory falls through to the "not found" branch instead.
+        self.assertEqual(response.data['detail'], 'Invalid filename')
+
+    @patch('apps.backups.services.get_backup_dir')
+    def test_download_backup_rejects_symlink_into_sibling_prefix_directory(self, mock_get_backup_dir):
+        """A symlink to a sibling directory sharing the backup dir's name as a prefix is not served"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        backup_dir.mkdir()
+        evil_dir = Path(self.temp_backup_dir) / "backups-evil"
+        evil_dir.mkdir()
+        secret = evil_dir / "secret.zip"
+        secret.write_text("secret")
+        (backup_dir / "link.zip").symlink_to(secret)
+        mock_get_backup_dir.return_value = backup_dir
+
+        response = self.client.get(
+            '/api/backups/link.zip/download/',
+            HTTP_AUTHORIZATION=self.get_auth_header(self.admin_user),
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.data['detail'], 'Invalid filename')
+
+    @patch('apps.backups.api_views.restore_backup_task')
+    @patch('apps.backups.services.get_backup_dir')
+    def test_restore_backup_rejects_dot_filename(self, mock_get_backup_dir, mock_task):
+        """'.' passes the view's substring check; the service refuses it, so no restore is queued"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        backup_dir.mkdir()
+        mock_get_backup_dir.return_value = backup_dir
+        mock_task.delay.return_value.id = "task-id"
+
+        response = self.client.post(
+            '/api/backups/./restore/',
+            HTTP_AUTHORIZATION=self.get_auth_header(self.admin_user),
+        )
+
+        self.assertEqual(response.status_code, 404)
+        mock_task.delay.assert_not_called()
 
     def test_list_backups_requires_admin(self):
         """Test that listing backups requires admin privileges"""
@@ -1241,6 +1358,35 @@ class BackupTasksTestCase(TestCase):
         import shutil
         if Path(self.temp_backup_dir).exists():
             shutil.rmtree(self.temp_backup_dir)
+
+    @patch('apps.backups.tasks.call_command')
+    @patch('apps.backups.tasks.services.restore_backup')
+    @patch('apps.backups.services.get_backup_dir')
+    def test_restore_backup_task_rejects_path_outside_backup_dir(
+        self, mock_get_backup_dir, mock_restore, mock_call_command
+    ):
+        """The restore task refuses a traversal name itself, whatever the view checked"""
+        backup_dir = Path(self.temp_backup_dir) / "backups"
+        (backup_dir / "sub").mkdir(parents=True)
+        mock_get_backup_dir.return_value = backup_dir
+        victim = Path(self.temp_backup_dir) / "victim.zip"
+        inner = backup_dir / "sub" / "inner.zip"
+        inner.write_text("not a backup")
+
+        names = (
+            "../victim.zip", str(victim), "sub/../../victim.zip",
+            "sub/inner.zip", "..", ".", "",
+        )
+        for name in names:
+            with self.subTest(name=name):
+                victim.write_text("not a backup")
+                result = restore_backup_task.apply(args=(name,)).get()
+                self.assertEqual(result["status"], "failed")
+                self.assertIn("Invalid backup filename", result["error"])
+                mock_restore.assert_not_called()
+                mock_call_command.assert_not_called()
+                self.assertEqual(victim.read_text(), "not a backup")
+                self.assertTrue(inner.exists())
 
     @patch('apps.backups.tasks.services.list_backups')
     @patch('apps.backups.tasks.services.delete_backup')

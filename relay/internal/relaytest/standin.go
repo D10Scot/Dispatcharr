@@ -31,16 +31,16 @@ import (
 // re-executes itself. A package that spawns the stand-in declares one
 // trampoline test,
 //
-//	func TestStandIn(t *testing.T) {
-//		if os.Getenv(StandInEnv) != "1" { return }
-//		os.Exit(RunStandIn(StandInArgs()))
-//	}
+//	func TestStandIn(_ *testing.T) { relaytest.Trampoline() }
+//
+// (detection is IsStandIn, by argv alone; there is no environment variable
+// and no env(1) wrapper, so tests may run in parallel.)
 //
 // and StandInCommand builds the (command, argv) pair that reaches it:
 // os.Args[0] with -test.run=^TestStandIn$ and the stand-in's own flags after
 // "--". The relay's spawn passes os.Environ() to the child exactly as
-// input/manager.py:839 passes os.environ, so a t.Setenv(StandInEnv, "1") in
-// the test is what turns the re-executed binary into the stand-in. This is
+// input/manager.py:839 passes os.environ, so the child inherits the
+// parent's environment; with argv detection nothing needs setting. This is
 // the shape os/exec's own tests use, and it needs no Python and no second
 // executable on PATH -- which also keeps the module free of anything that
 // could look like a second implementation of ffmpeg.
@@ -104,61 +104,102 @@ import (
 //	                         the relay's reaction to the bytes, the exit and
 //	                         its moment, which a real encoder cannot be made to
 //	                         produce exactly on demand (hls.go).
+//	--fd-fragment-interval S with --fd-file: write every file at once, box by
+//	                         box, pausing S seconds after each mdat, so
+//	                         fragments arrive at an encoder's pace rather than
+//	                         as one burst
 //	--wait-stdin-eof         with --fd-file: after writing, drain fd 0 and exit
 //	                         only at its EOF -- a generation that ends because
 //	                         the relay closed its input
 //	--ignore-stdin-eof       with --fd-file: after writing, stay alive whatever
 //	                         fd 0 does -- a generation that will not exit
 
-// StandInEnv is the environment variable that turns the re-executed test
-// binary into the stand-in.
-const StandInEnv = "RELAY_STANDIN"
+// standInRunPattern is the -test.run the builder puts first in the child's
+// argv. Nothing else launches a test binary with it in that position (go test
+// itself leads with -test.paniconexit0), so its presence says "the builder
+// launched me"; the "--" after it is the stand-in's own marker.
+//
+// Caveat: a `go test -c` binary run directly with the pattern as its FIRST
+// argument (`./x.test '-test.run=^TestStandIn$' -test.v`) trips the exit-98
+// guard in Trampoline; put the pattern after another flag instead.
+const standInRunPattern = "-test.run=^TestStandIn$"
 
 // StandInCommand is the (command, argv) a fake control plane answers with to
-// make the relay spawn the stand-in with args.
+// make the relay spawn the stand-in with args. It is the only builder: the
+// child is os.Args[0], the test binary, never anything found on PATH, so a
+// stand-in can not fall through to a real ffmpeg.
 func StandInCommand(args ...string) (command string, argv []string) {
-	argv = append([]string{"-test.run=^TestStandIn$", "--"}, args...)
+	argv = append([]string{standInRunPattern, "--"}, args...)
 	return os.Args[0], argv
 }
 
-// StandInArgs is the stand-in's own arguments: everything after "--".
+// launchedByBuilder reports whether argv has the shape StandInCommand gives.
+func launchedByBuilder() bool {
+	return len(os.Args) >= 2 && os.Args[1] == standInRunPattern
+}
+
+// IsStandIn is the one detection rule: this process is a re-executed stand-in
+// when argv is [binary, -test.run=^TestStandIn$, "--", flags...]. It reads
+// argv only, never the environment, so it needs no t.Setenv in the parent and
+// is safe under t.Parallel, and it holds whatever environment the relay's
+// spawn hands the child (a profile may set its own).
+func IsStandIn() bool {
+	return launchedByBuilder() && len(os.Args) >= 3 && os.Args[2] == "--"
+}
+
+// StandInArgs is the stand-in's own arguments, everything after "--", or nil
+// when this process is not the stand-in.
 func StandInArgs() []string {
-	for i, a := range os.Args {
-		if a == "--" {
-			return os.Args[i+1:]
-		}
+	if !IsStandIn() {
+		return nil
 	}
-	return nil
+	return os.Args[3:]
+}
+
+// Trampoline is the body of every package's TestStandIn. It returns at once in
+// an ordinary run, becomes the stand-in (and exits) in a re-executed child, and
+// stops loudly, naming the stand-in, if the child was launched by the builder
+// but the detection rule disagrees: a child that returned quietly would pass
+// as an ffmpeg that wrote nothing and exited 0.
+func Trampoline() {
+	if IsStandIn() {
+		os.Exit(RunStandIn(StandInArgs()))
+	}
+	if launchedByBuilder() {
+		fmt.Fprintln(os.Stderr, "relaytest: this process was launched as the stand-in (StandInCommand's argv) but IsStandIn() is false; refusing to run as a silent no-op")
+		os.Exit(98)
+	}
 }
 
 type standInOptions struct {
-	input          string
-	corpus         string
-	interval       time.Duration
-	loop           bool
-	exitAfter      int
-	exitCode       int
-	deadAirAfter   int
-	echoArgv       bool
-	ignoreSigterm  bool
-	stdinProbe     bool
-	fmp4Fragments  int
-	haveFMP4       bool
-	fmp4Interval   time.Duration
-	fmp4BSFError   bool
-	fmp4Exit       bool
-	spawnLog       string
-	tsPID          int
-	haveTSPID      bool
-	stdinPIDLog    string
-	fdFiles        []fdFile
-	waitStdinEOF   bool
-	ignoreStdinEOF bool
-	haveExitAfter  bool
-	haveDeadAir    bool
-	positional     []string
-	originalArgs   []string
-	fatalParseFlag string
+	input              string
+	corpus             string
+	interval           time.Duration
+	loop               bool
+	exitAfter          int
+	exitCode           int
+	deadAirAfter       int
+	echoArgv           bool
+	ignoreSigterm      bool
+	stdinProbe         bool
+	fmp4Fragments      int
+	haveFMP4           bool
+	fmp4Interval       time.Duration
+	fmp4BSFError       bool
+	fmp4Exit           bool
+	spawnLog           string
+	tsPID              int
+	haveTSPID          bool
+	stdinPIDLog        string
+	fdFiles            []fdFile
+	fdFragmentInterval time.Duration
+	waitStdinEOF       bool
+	ignoreStdinEOF     bool
+	haveExitAfter      bool
+	haveDeadAir        bool
+	positional         []string
+	originalArgs       []string
+	fatalParseFlag     string
 }
 
 func parseStandIn(args []string) standInOptions {
@@ -216,6 +257,9 @@ func parseStandIn(args []string) standInOptions {
 			} else {
 				o.fatalParseFlag = a
 			}
+		case "--fd-fragment-interval":
+			secs, _ := strconv.ParseFloat(next(), 64)
+			o.fdFragmentInterval = time.Duration(secs * float64(time.Second))
 		case "--wait-stdin-eof":
 			o.waitStdinEOF = true
 		case "--ignore-stdin-eof":

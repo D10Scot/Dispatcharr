@@ -38,6 +38,7 @@ import {
 } from '../../utils/forms/UserUtils.js';
 import { generateSecurePassword } from '../../utils/securePassword';
 import { selectableOutputProfiles } from '../../utils/outputProfiles';
+import SsoIdentities from './SsoIdentities';
 
 const User = ({ user = null, isOpen, onClose }) => {
   const profiles = useChannelsStore((s) => s.profiles);
@@ -119,6 +120,7 @@ const User = ({ user = null, isOpen, onClose }) => {
   const isAdmin = authUser.user_level == USER_LEVELS.ADMIN;
   const isEditingSelf = authUser.id === user?.id;
   const showPermissions = isAdmin && !isEditingSelf;
+  const showSso = Boolean(user?.id) && (isAdmin || isEditingSelf);
 
   const canGenerateKey =
     authUser.user_level == USER_LEVELS.ADMIN || authUser.id === user?.id;
@@ -186,6 +188,7 @@ const User = ({ user = null, isOpen, onClose }) => {
             )}
             <TabsTab value="epg">EPG Defaults</TabsTab>
             <TabsTab value="api">API &amp; XC</TabsTab>
+            {showSso && <TabsTab value="sso">Single sign-on</TabsTab>}
           </TabsList>
 
           <TabsPanel value="account">
@@ -255,6 +258,12 @@ const User = ({ user = null, isOpen, onClose }) => {
                   }))}
                 />
                 <Switch
+                  label="Active"
+                  description="Inactive users cannot sign in, and their tokens, API key and Xtream (XC) credentials stop working. A stream already playing is not stopped; it continues until the player disconnects."
+                  {...form.getInputProps('is_active', { type: 'checkbox' })}
+                  key={form.key('is_active')}
+                />
+                <Switch
                   label="Hide Mature Content"
                   description="Hide channels marked as mature content (admin users not affected)"
                   {...form.getInputProps('hide_adult_content', {
@@ -301,6 +310,16 @@ const User = ({ user = null, isOpen, onClose }) => {
               </Group>
             </Stack>
           </TabsPanel>
+
+          {showSso && (
+            <TabsPanel value="sso">
+              <SsoIdentities
+                userId={user.id}
+                isAdmin={isAdmin}
+                isSelf={isEditingSelf}
+              />
+            </TabsPanel>
+          )}
 
           <TabsPanel value="api">
             <Stack gap="sm">

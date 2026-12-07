@@ -14,7 +14,9 @@ import "sort"
 // and /proxy/ts/next_stream/ does not.
 //
 // The return is update_url's own (input/manager.py:1462-1540): false when
-// the URL is the one already playing, true when the switch was applied. The
+// the URL is the one already playing, true when the switch was applied --
+// and false, too, once the run loop has ended (Ended): a switch accepted
+// then would be parked with nothing left to run it. The
 // caller -- not this method -- is what turns a false into change_stream_url's
 // `success: true`, because that layer treats an unchanged URL as a metadata
 // refresh rather than a failure (channel_service.py:487-490's own comment).
@@ -27,6 +29,14 @@ func (c *Channel) Advance(resolved Resolved, resetTried bool) bool {
 	defer c.switchMu.Unlock()
 
 	c.mu.Lock()
+	if c.switchingEnded {
+		// The run loop has given up (endSwitching): a source parked now
+		// would never run. Refused before anything is touched -- no tried
+		// set reset, no metadata change, no stream_switch.
+		c.mu.Unlock()
+		c.log.Info("the operator switch arrived after the channel ended", "channel", c.id)
+		return false
+	}
 	if resetTried {
 		c.tried = map[int]bool{}
 	}
@@ -52,17 +62,37 @@ func (c *Channel) Advance(resolved Resolved, resetTried bool) bool {
 
 	c.applySwitch(resolved)
 
+	// A switch leaves buffering, as failoverFromBuffering's does
+	// (:1190-1197's hset ACTIVE): the new source's speed reports Steady,
+	// never Ended, so nothing else would take the state back. Through the
+	// guarded recovery edge, which raises no event. Here it runs under
+	// switchMu and outside mu (reportBuffering takes mu itself);
+	// failoverFromBuffering makes the same call after its switch has
+	// released switchMu. The next attempt's start clears it as well
+	// (runAttempt); this one covers the window before that attempt runs.
+	c.reportBuffering(false)
+
 	// The run loop adopts the parked source when the running attempt
 	// returns, exactly as a buffering-triggered switch does
 	// (failoverFromBuffering). Cancelling the attempt is what makes it
 	// return: update_url closes the socket or the transcode process at the
 	// same point (:1481-1486).
+	//
+	// With no attempt running (the retry backoff, or between attempts)
+	// there is nothing to cancel: the run loop checks for a parked source
+	// before it starts the next attempt, and the signal cuts a backoff
+	// short so the operator's choice is not held behind it.
 	c.mu.Lock()
 	c.pending = &resolved
 	cancel := c.cancelAttempt
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	} else {
+		select {
+		case c.advanced <- struct{}{}:
+		default:
+		}
 	}
 	return true
 }

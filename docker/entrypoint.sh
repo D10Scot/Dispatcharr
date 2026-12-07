@@ -180,9 +180,9 @@ export DISPATCHARR_TIMESTAMP=$(python -c "import sys; sys.path.append('/app'); i
 
 # Display version information with timestamp if available
 if [ -n "$DISPATCHARR_TIMESTAMP" ]; then
-    echo "📦 Dispatcharr version: ${DISPATCHARR_VERSION} (build: ${DISPATCHARR_TIMESTAMP})"
+    echo "📦 Mino version: ${DISPATCHARR_VERSION} (build: ${DISPATCHARR_TIMESTAMP})"
 else
-    echo "📦 Dispatcharr version: ${DISPATCHARR_VERSION}"
+    echo "📦 Mino version: ${DISPATCHARR_VERSION}"
 fi
 export DISPATCHARR_LOG_LEVEL
 # Set log level with default if not provided
@@ -235,7 +235,7 @@ export DISPATCHARR_RELAY_PORT=${DISPATCHARR_RELAY_PORT:-5657}
 # Exported here so all three see one value.
 export DISPATCHARR_RELAY_GO_PORT=${DISPATCHARR_RELAY_GO_PORT:-5658}
 
-# Translate Dispatcharr POSTGRES_SSL_* env vars into libpq-recognized PGSSL*
+# Translate Mino POSTGRES_SSL_* env vars into libpq-recognized PGSSL*
 # env vars. Called once before any external PostgreSQL connection; all child
 # processes (psql, pg_dump, pg_isready, createdb, dropdb) inherit these
 # automatically. No-op when POSTGRES_SSL is not "true".
@@ -289,7 +289,8 @@ variables=(
 # Optional variables, only propagate when set to avoid noisy warnings
 for _opt_var in POSTGRES_SSL POSTGRES_SSL_MODE POSTGRES_SSL_CA_CERT POSTGRES_SSL_CERT POSTGRES_SSL_KEY \
                 REDIS_SSL REDIS_SSL_VERIFY REDIS_SSL_CA_CERT REDIS_SSL_CERT REDIS_SSL_KEY \
-                DISPATCHARR_SETUP_ALLOWED_IP DISPATCHARR_TRUSTED_PROXIES; do
+                DISPATCHARR_SETUP_ALLOWED_IP DISPATCHARR_TRUSTED_PROXIES MINO_OIDC_ALLOW_HTTP \
+                MINO_PASSWORD_LOGIN_FORCE; do
     if [ -n "${!_opt_var+x}" ]; then
         variables+=("$_opt_var")
     fi
@@ -318,7 +319,7 @@ chmod +x /etc/profile.d/dispatcharr.sh
 if ! grep -q "profile.d/dispatcharr.sh" /root/.bashrc 2>/dev/null; then
     cat >> /root/.bashrc << 'EOF'
 
-# Source Dispatcharr environment variables
+# Source Mino environment variables
 if [ -f /etc/profile.d/dispatcharr.sh ]; then
     . /etc/profile.d/dispatcharr.sh
 fi

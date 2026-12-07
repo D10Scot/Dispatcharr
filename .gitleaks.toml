@@ -1,4 +1,4 @@
-title = "Dispatcharr gitleaks config"
+title = "Mino gitleaks config"
 
 # Keep every default rule; only add allowlist entries below for confirmed
 # false positives, each with a reason. Don't broaden this to silence real
@@ -26,4 +26,30 @@ regexes = [
   '''^(v1\.[0-9]+\.)?5ce39464af1f52fac92ab6dd8101b289c2b9acce93d392216ac0dbcfa53a1fae$''',
   '''^(v1\.[0-9]+\.)?16c32b6499ba30786464bfb130d785fbc3a8b817c7cc5a0e0d73316a60fd702c$''',
   '''^(v1\.[0-9]+\.)?6d24abde774fa01f0c94981f04c77f0b714398dffc379a09c580ac5e00c816d1$''',
+]
+
+[[allowlists]]
+description = "Observability spec redaction sentinel: S3NT1NEL-pw-9d2f is a made-up value the spec's leak tests plant in a URL password, an exception message and an operator resource attribute, then assert never reaches a span, metric, structured log field or /metrics (docs/superpowers/specs/2026-10-31-observability-design.md, D9 and D13). It is a test literal and valid for nothing. It is allowlisted by exact value (regexTarget = secret) and only for the one rule that fires, never by path, so the implementation PRs' test files may carry it while a real secret in any of those files is still caught by every rule."
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = [
+  '''^S3NT1NEL-pw-9d2f$''',
+]
+
+[[allowlists]]
+description = "OIDC SSO test sentinels: SENTINEL-ROTATED-31d7 and SENTINEL-ROTATED-9c1d are made-up client secrets the SSO S1 tests (apps/accounts/tests/test_oidc_audit.py, test_oidc_providers.py) send to the provider admin API and then assert never appear in a response, an audit payload or a log line (docs/superpowers/specs/2026-10-31-sso-oidc-design.md, S1). They are test literals and valid for nothing. They are allowlisted by exact value (regexTarget = secret) and only for the one rule that fires, never by path, so a real secret in either file is still caught by every rule. The entry lives on main because CI's gitleaks scans every ref with full history, so a branch carrying the literals fails the check for every run whose own config lacks it."
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = [
+  '''^SENTINEL-ROTATED-31d7$''',
+  '''^SENTINEL-ROTATED-9c1d$''',
+]
+
+[[allowlists]]
+description = "Request-log redaction test sentinels: xcpass-sentinel-q7 and xcpass2-sentinel-q7 are made-up Xtream passwords the request-log redaction guard (e2e/tests/guards/request-log-redaction.cases.json) puts in a query string and then asserts are masked in the nginx and uWSGI request logs. They are test literals and valid for nothing. They are allowlisted by exact value (regexTarget = secret) and only for the one rule that fires, never by path, so a real secret in that file is still caught by every rule. The entry lives on main because CI's gitleaks scans every ref with full history, so a branch carrying the literals fails the check for every run whose own config lacks it."
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = [
+  '''^xcpass-sentinel-q7$''',
+  '''^xcpass2-sentinel-q7$''',
 ]

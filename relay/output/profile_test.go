@@ -27,7 +27,6 @@ const (
 // structurally what an Output Profile does (raw TS in, TS out).
 func standInProfile(t *testing.T, source *buffer.Ring, args ...string) ProfileConfig {
 	t.Helper()
-	t.Setenv(relaytest.StandInEnv, "1")
 	command, argv := relaytest.StandInCommand(
 		append(args, "--ts-pid", strconv.Itoa(transcodePID), "-i", "pipe:0")...)
 	return ProfileConfig{

@@ -825,7 +825,11 @@ class PluginRepoListCreateAPIView(PluginAuthMixin, APIView):
             key_text = repo.public_key if not repo.is_official else None
             data, verified = _fetch_manifest(repo.url, public_key_text=key_text)
         except Exception as e:
-            logger.warning("Initial manifest fetch failed for %s: %s", repo.url, e)
+            logger.warning(
+                "Initial manifest fetch failed for %s: %s",
+                redact_url(repo.url),
+                type(e).__name__,
+            )
             repo.delete()
             return Response(
                 {"error": "Failed to fetch manifest. Check the URL and try again."},
@@ -995,7 +999,9 @@ class PluginRepoRefreshAPIView(PluginAuthMixin, APIView):
             key_text = repo.public_key if not repo.is_official else None
             data, verified = _fetch_manifest(repo.url, public_key_text=key_text)
         except Exception as e:
-            logger.exception("Manifest fetch failed for %s", repo.url)
+            logger.error(
+                "Manifest fetch failed for %s: %s", redact_url(repo.url), type(e).__name__
+            )
             return Response(
                 {"error": "Failed to fetch manifest. Check the URL and try again."},
                 status=status.HTTP_502_BAD_GATEWAY,
@@ -1253,7 +1259,7 @@ class PluginInstallFromRepoAPIView(PluginAuthMixin, APIView):
             if dash_key != plugin_key:
                 existing_cfg = PluginConfig.objects.filter(key=dash_key).first()
 
-        # Version compatibility check against the running Dispatcharr version
+        # Version compatibility check against the running Mino version
         min_version = request.data.get("min_dispatcharr_version")
         max_version = request.data.get("max_dispatcharr_version")
         if min_version or max_version:
@@ -1261,12 +1267,12 @@ class PluginInstallFromRepoAPIView(PluginAuthMixin, APIView):
             try:
                 if min_version and _compare_versions(app_version, min_version) < 0:
                     return Response(
-                        {"error": f"This plugin version requires Dispatcharr {min_version} or newer (you have {app_version})"},
+                        {"error": f"This plugin version requires Mino {min_version} or newer (you have {app_version})"},
                         status=status.HTTP_400_BAD_REQUEST,
                     )
                 if max_version and _compare_versions(app_version, max_version) > 0:
                     return Response(
-                        {"error": f"This plugin version requires Dispatcharr {max_version} or older (you have {app_version})"},
+                        {"error": f"This plugin version requires Mino {max_version} or older (you have {app_version})"},
                         status=status.HTTP_400_BAD_REQUEST,
                     )
             except (ValueError, TypeError):

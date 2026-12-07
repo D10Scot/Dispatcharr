@@ -84,6 +84,7 @@ func buildRealAsset(t *testing.T, ffmpegPath string) []byte {
 const armingFloor = 4 * time.Second
 
 func TestTheCumulativeLeadMustBurnOffBeforeTheDetectorArms(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real ffmpeg for ~20s; run without -short")
 	}

@@ -11,6 +11,12 @@ import useUsersStore from './users';
 import API from '../api';
 import { USER_LEVELS } from '../constants';
 import { DEFAULT_ADMIN_ORDER, DEFAULT_USER_ORDER } from '../config/navigation';
+import { showNotification } from '../utils/notificationUtils.js';
+import {
+  credentialWarningMessage,
+  postLoginDestination,
+  safeNextPath,
+} from '../utils/sso/ssoUtils.js';
 
 const decodeToken = (token) => {
   if (!token) return null;
@@ -22,6 +28,25 @@ const decodeToken = (token) => {
 const isTokenExpired = (expirationTime) => {
   const now = Math.floor(Date.now() / 1000);
   return now >= expirationTime;
+};
+
+// A refresh refused because another request held the admin-floor lock (503
+// admin_floor_busy) is retried after its Retry-After delay rather than signing the
+// user out: the refresh token was not used up. At most REFRESH_ATTEMPTS attempts in
+// all; then the usual failure path.
+export const REFRESH_ATTEMPTS = 3;
+const MAX_RETRY_AFTER_SECONDS = 10;
+
+const isAdminFloorBusy = (error) =>
+  error?.status === 503 && error?.body?.code === 'admin_floor_busy';
+
+const retryAfterMs = (error) => {
+  const seconds = Number.parseInt(
+    error?.response?.headers?.get?.('Retry-After'),
+    10
+  );
+  if (!Number.isFinite(seconds) || seconds < 0) return 1000;
+  return Math.min(seconds, MAX_RETRY_AFTER_SECONDS) * 1000;
 };
 
 const useAuthStore = create((set, get) => ({
@@ -142,6 +167,11 @@ const useAuthStore = create((set, get) => ({
 
       // Note: Logos are loaded after the Channels page tables finish loading
       // This is handled by the tables themselves signaling completion
+
+      if (user.user_level >= USER_LEVELS.ADMIN) {
+        // Not awaited: a notice must never delay or fail the bootstrap.
+        get().showCredentialWarnings();
+      }
     } catch (error) {
       console.error('Error initializing data:', error);
       set({ isInitializing: false });
@@ -173,21 +203,112 @@ const useAuthStore = create((set, get) => ({
       : localStorage.getItem('accessToken');
   },
 
+  // Store a token pair exactly as a password login does. It REPLACES any stored
+  // pair and resets the initialisation flags so the next initData reloads `user`
+  // (initData skips an initialised session).
+  loginWithTokens: ({ access, refresh }) => {
+    const expiration = decodeToken(access);
+    set({
+      accessToken: access,
+      refreshToken: refresh,
+      tokenExpiration: expiration,
+      isInitialized: false,
+      isInitializing: false,
+    });
+    localStorage.setItem('accessToken', access);
+    localStorage.setItem('refreshToken', refresh);
+    localStorage.setItem('tokenExpiration', expiration);
+  },
+
+  // Drop the stored pair without calling the backend (logout() sends the
+  // possibly stale token through the refreshing request wrapper).
+  clearSession: () => {
+    set({
+      accessToken: null,
+      refreshToken: null,
+      tokenExpiration: null,
+      isAuthenticated: false,
+      isInitialized: false,
+      isInitializing: false,
+      user: null,
+    });
+    localStorage.removeItem('accessToken');
+    localStorage.removeItem('refreshToken');
+    localStorage.removeItem('tokenExpiration');
+  },
+
+  // Redeem the single-use handoff code the callback left in the URL fragment
+  // (spec 4, 5.7). The fragment is read and REMOVED from the address bar before
+  // the exchange request this function makes, so the code does not stay in
+  // history or reach a retry. (Requests App starts earlier, such as the
+  // superuser check, cannot carry it: a fragment is never sent in a request or
+  // a Referer.) The code is held in a local only: not logged, not stored.
+  completeSsoHandoff: async () => {
+    const params = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const code = params.get('code');
+    window.history.replaceState(
+      null,
+      '',
+      window.location.pathname + window.location.search
+    );
+
+    const fail = (ssoError) => {
+      get().clearSession();
+      return { ok: false, ssoError };
+    };
+    if (!code) return fail('exchange_failed');
+
+    let response;
+    try {
+      response = await API.exchangeSsoCode(code);
+    } catch (error) {
+      return fail(
+        error?.body?.code === 'sso_unavailable'
+          ? 'sso_unavailable'
+          : 'exchange_failed'
+      );
+    }
+    if (!response?.access || !response?.refresh) {
+      return fail('exchange_failed');
+    }
+
+    get().loginWithTokens(response);
+    const intent = response.intent === 'link' ? 'link' : 'login';
+    // The server validated `next`; validate again, it is a navigation target.
+    const next =
+      intent === 'link'
+        ? '/users'
+        : postLoginDestination(safeNextPath(response.next));
+    return { ok: true, intent, next };
+  },
+
+  // One notification per credential that is expiring or expired (spec 5.2).
+  // A failure of the call is ignored.
+  showCredentialWarnings: async () => {
+    try {
+      const settings = await API.getAuthSettings();
+      const warnings = Array.isArray(settings?.credential_warnings)
+        ? settings.credential_warnings
+        : [];
+      warnings.forEach((warning) => {
+        showNotification({
+          title: 'Single sign-on credential',
+          message: credentialWarningMessage(warning),
+          color: warning?.state === 'expired' ? 'red' : 'yellow',
+          autoClose: false,
+        });
+      });
+    } catch {
+      // ignored by design
+    }
+  },
+
   // Action to login
   login: async ({ username, password }) => {
     try {
       const response = await API.login(username, password);
       if (response.access) {
-        const expiration = decodeToken(response.access);
-        set({
-          accessToken: response.access,
-          refreshToken: response.refresh,
-          tokenExpiration: expiration, // 1 hour from now
-        });
-        // Store in localStorage
-        localStorage.setItem('accessToken', response.access);
-        localStorage.setItem('refreshToken', response.refresh);
-        localStorage.setItem('tokenExpiration', expiration);
+        get().loginWithTokens(response);
 
         // Don't start background loading here - let it happen after app initialization
       }
@@ -201,23 +322,37 @@ const useAuthStore = create((set, get) => ({
     const refreshToken = localStorage.getItem('refreshToken');
     if (!refreshToken) return false;
 
-    try {
-      const data = await API.refreshToken(refreshToken);
-      if (data?.access) {
-        set({
-          accessToken: data.access,
-          tokenExpiration: decodeToken(data.access),
-        });
-        localStorage.setItem('accessToken', data.access);
-        localStorage.setItem('tokenExpiration', decodeToken(data.access));
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const data = await API.refreshToken(refreshToken);
+        if (data?.access) {
+          set({
+            accessToken: data.access,
+            tokenExpiration: decodeToken(data.access),
+          });
+          localStorage.setItem('accessToken', data.access);
+          localStorage.setItem('tokenExpiration', decodeToken(data.access));
 
-        return data.access;
+          return data.access;
+        }
+        return false;
+      } catch (error) {
+        if (isAdminFloorBusy(error) && attempt < REFRESH_ATTEMPTS) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, retryAfterMs(error))
+          );
+          // A logout or a new sign-in during the wait replaced the session this
+          // retry started from: abandon it, leaving the current session (or its
+          // absence) untouched.
+          if (localStorage.getItem('refreshToken') !== refreshToken) {
+            return false;
+          }
+          continue;
+        }
+        console.error('Token refresh failed:', error);
+        await get().logout();
+        return false;
       }
-      return false;
-    } catch (error) {
-      console.error('Token refresh failed:', error);
-      await get().logout();
-      return false;
     }
   },
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/D10Scot/Dispatcharr/relay/redact"
+	"github.com/D10Scot/Dispatcharr/relay/telemetry"
 )
 
 // Resolver is how a channel asks for its next source: the port of
@@ -159,7 +160,12 @@ type failureCounter struct {
 }
 
 func (f *failureCounter) record() int {
-	now := f.now()
+	return f.recordAt(f.now())
+}
+
+// recordAt is record at a time the caller read, so the clock is not called
+// under the channel's mu (recordFailure).
+func (f *failureCounter) recordAt(now time.Time) int {
 	if !f.last.IsZero() && now.Sub(f.last) > f.window {
 		f.count = 0
 	}
@@ -187,13 +193,55 @@ func (f *failureCounter) clear() {
 // Serialised by switchMu, because the stderr reader and the run loop can
 // both reach it, and a second switch racing the first would exclude the
 // wrong stream id.
-func (c *Channel) failover(ctx context.Context, why string) (Resolved, bool) {
+//
+// It owns relay.failover and M4 (observability D11): the span is a new root
+// linked to the tune that published the channel, the resolver's next-source
+// call is its child, and each return ends it and counts once with the
+// outcome that return reports.
+//
+// A PARKED SOURCE IS ADOPTED INSTEAD. An operator's Advance that landed
+// after the attempt ended and before this call took switchMu has already
+// applied its source and parked it. Failing over on top of it would rename
+// the channel to the failover's stream while the loop's next check adopted
+// the operator's, or, unchecked, would override the operator's choice with
+// a switch decided about the source the operator replaced. Every park is
+// made under switchMu, so the check here is exact: parked reports the
+// adoption, which spends no switch (an operator's Advance is not counted;
+// a buffering switch's park was counted when it was made).
+func (c *Channel) failover(ctx context.Context, why string) (resolved Resolved, parked bool, ok bool) {
 	c.switchMu.Lock()
 	defer c.switchMu.Unlock()
+	if pending := c.takePending(); pending != nil {
+		c.log.Info("a switch is parked; adopting it instead of failing over", "channel", c.id, "trigger", why, "stream", pending.Info.StreamID)
+		return *pending, true, true
+	}
+	resolved, ok = c.failoverSwitchLocked(ctx, why)
+	return resolved, false, ok
+}
 
+// failoverSwitchLocked is failover's span, body and count, under switchMu,
+// which the caller holds: failover() for the run loop's two triggers, and
+// failoverFromBuffering for the stderr reader's, which must re-check its
+// generation in the same critical section before anything here runs.
+func (c *Channel) failoverSwitchLocked(ctx context.Context, why string) (Resolved, bool) {
+	ctx, span := telemetry.StartFailover(ctx, c.tuneRef)
+	if c.pk > 0 {
+		span.SetChannelID(c.pk)
+	}
+	span.SetTrigger(why)
+	resolved, outcome := c.failoverLocked(ctx, why)
+	span.SetOutcome(outcome)
+	span.End()
+	telemetry.Current().Failover(ctx, c.pk, why, outcome)
+	return resolved, outcome == telemetry.OutcomeSwitched
+}
+
+// failoverLocked is failover's body, under switchMu. It returns the resolved
+// source and M4's outcome; only OutcomeSwitched carries a source.
+func (c *Channel) failoverLocked(ctx context.Context, why string) (Resolved, string) {
 	if c.resolver == nil {
 		c.log.Error("no alternate stream available: this channel has no resolver", "channel", c.id, "trigger", why)
-		return Resolved{}, false
+		return Resolved{}, telemetry.OutcomeNoResolver
 	}
 
 	c.mu.RLock()
@@ -212,10 +260,10 @@ func (c *Channel) failover(ctx context.Context, why string) (Resolved, bool) {
 	if err != nil {
 		if errors.Is(err, ErrNoAlternate) {
 			c.log.Error("no alternate stream available", "channel", c.id, "trigger", why)
-		} else {
-			c.log.Error("the failover could not be resolved", "channel", c.id, "trigger", why, "error", redact.Error(err))
+			return Resolved{}, telemetry.OutcomeNoAlternate
 		}
-		return Resolved{}, false
+		c.log.Error("the failover could not be resolved", "channel", c.id, "trigger", why, "error", redact.Error(err))
+		return Resolved{}, telemetry.OutcomeUnresolved
 	}
 
 	c.mu.Lock()
@@ -226,7 +274,7 @@ func (c *Channel) failover(ctx context.Context, why string) (Resolved, bool) {
 		// update_url returns False on the URL already playing, and
 		// _try_next_stream reports the failover failed (:2143-2153).
 		c.log.Error("the failover named the URL already playing", "channel", c.id, "stream", resolved.Info.StreamID)
-		return Resolved{}, false
+		return Resolved{}, telemetry.OutcomeSameURL
 	}
 
 	c.log.Info("switching stream", "channel", c.id, "trigger", why, "stream", resolved.Info.StreamID, "m3u_profile", resolved.Info.M3UProfileID)
@@ -242,7 +290,7 @@ func (c *Channel) failover(ctx context.Context, why string) (Resolved, bool) {
 		// (:2191-2202).
 		c.emit("channel_error", map[string]any{"reason": "degraded_failover"})
 	}
-	return resolved, true
+	return resolved, telemetry.OutcomeSwitched
 }
 
 // applySwitch is update_url's success path (input/manager.py:1479-1530)
@@ -263,6 +311,7 @@ func (c *Channel) applySwitch(resolved Resolved) {
 	c.mu.Lock()
 	c.ring.ResetPosition()
 	c.source = resolved.Info
+	c.sourceGen++
 	c.currentStreamID = resolved.Info.StreamID
 	c.failures.clear()
 	// The Output Profile set travels on every next-source answer, so a
@@ -305,29 +354,37 @@ func (c *Channel) applySwitch(resolved Resolved) {
 // still delivering, only slowly. The caller defers (Detector.Defer), so a
 // spent budget is re-checked once per buffering_timeout, locally.
 //
-// The new source is parked for the run loop and the running attempt is
+// The new source is parked for the run loop, under the same hold of
+// switchMu as the switch (bufferingSwitch), and the running attempt is
 // cancelled; Run returns to the loop once this reader has returned, because
 // TranscodeSource.Run waits for its stderr reader before it returns, exactly
 // as Python's update_url kills the process the reader was reading.
-func (c *Channel) failoverFromBuffering(bufferingFor time.Duration) bool {
+//
+// GEN IS THE READER'S SOURCE GENERATION, RE-CHECKED UNDER switchMu. The
+// reader's record passed reportProgress's gate in an earlier critical
+// section, and the detector's verdict came after it; a switch that took
+// switchMu in between (an operator's Advance) has already replaced the
+// source this reader timed out. A mismatch therefore does nothing at all:
+// no next-source call, no switch, no relay.failover span or count, no
+// channel_failover, no budget spent. The check comes before the budget's, so
+// a stale reader does not log a spent budget against the operator's stream
+// either. The run loop's two failovers carry no reader generation and go
+// through failover() unchanged.
+//
+// The result is three-valued because the reader acts on three outcomes:
+// switched (reset its detector), failed (log the failure and defer the
+// next ask by one buffering_timeout) and superseded (return quietly: the
+// channel has moved on, this reader's child is being replaced, and an
+// Error saying the switch failed would be false in the operator's log).
+func (c *Channel) failoverFromBuffering(gen uint64, bufferingFor time.Duration) bufferingFailover {
 	ctx := c.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if used := c.switchCount(); used >= c.tuning.MaxStreamSwitches {
-		c.log.Warn("buffering timeout with the stream switch budget spent; staying on the current stream",
-			"channel", c.id, "switches", used, "max", c.tuning.MaxStreamSwitches)
-		return false
+	cancel, result := c.bufferingSwitch(ctx, gen)
+	if result != bufferingSwitched {
+		return result
 	}
-	resolved, ok := c.failover(ctx, "buffering_timeout")
-	if !ok {
-		return false
-	}
-	c.countSwitch()
-	c.mu.Lock()
-	c.pending = &resolved
-	cancel := c.cancelAttempt
-	c.mu.Unlock()
 	// :1190-1197's hset ACTIVE after the switch, through the guarded
 	// recovery edge -- the one existing writer of StateActive beside
 	// promoteOnFirstChunk, not a third.
@@ -339,7 +396,62 @@ func (c *Channel) failoverFromBuffering(bufferingFor time.Duration) bool {
 	if cancel != nil {
 		cancel()
 	}
-	return true
+	return bufferingSwitched
+}
+
+// bufferingFailover is failoverFromBuffering's result.
+type bufferingFailover int
+
+const (
+	// bufferingSwitched: the channel switched and parked the new source.
+	bufferingSwitched bufferingFailover = iota
+	// bufferingFailed: no switch (no alternate, an unresolved failover, a
+	// spent budget); the reader defers its next ask.
+	bufferingFailed
+	// bufferingSuperseded: the reader's generation is no longer current;
+	// nothing was asked and nothing changed.
+	bufferingSuperseded
+)
+
+// bufferingSwitch is failoverFromBuffering's switch: the generation gate,
+// the budget, the failover, the count and the park, all under one hold of
+// switchMu (lock order switchMu then mu, as everywhere). It returns the
+// running attempt's cancel, read in the park's critical section; the clear,
+// the event and the cancel run after switchMu is released.
+//
+// THE PARK IS UNDER switchMu, AS ADVANCE'S IS (advance.go). Parked after
+// the release, an operator's Advance could take switchMu in between, apply
+// its own source and park it, and this park would then overwrite it: the
+// run loop adopted the buffering failover's source while the channel's
+// metadata named the operator's, and channel_failover came after the
+// operator's stream_switch. Under the lock, a later Advance's park is the
+// one the loop finds.
+func (c *Channel) bufferingSwitch(ctx context.Context, gen uint64) (context.CancelFunc, bufferingFailover) {
+	c.switchMu.Lock()
+	defer c.switchMu.Unlock()
+	c.mu.RLock()
+	current := c.sourceGen
+	c.mu.RUnlock()
+	if gen != current {
+		c.log.Info("buffering timeout from a superseded child; the channel has switched since",
+			"channel", c.id, "generation", gen)
+		return nil, bufferingSuperseded
+	}
+	if used := c.switchCount(); used >= c.tuning.MaxStreamSwitches {
+		c.log.Warn("buffering timeout with the stream switch budget spent; staying on the current stream",
+			"channel", c.id, "switches", used, "max", c.tuning.MaxStreamSwitches)
+		return nil, bufferingFailed
+	}
+	resolved, ok := c.failoverSwitchLocked(ctx, "buffering_timeout")
+	if !ok {
+		return nil, bufferingFailed
+	}
+	c.countSwitch()
+	c.mu.Lock()
+	c.pending = &resolved
+	cancel := c.cancelAttempt
+	c.mu.Unlock()
+	return cancel, bufferingSwitched
 }
 
 func truncate(s string, n int) string {
