@@ -1,8 +1,128 @@
 {
  "detail": null,
- "fetched_at": "2026-12-07T18:35:56+00:00",
+ "fetched_at": "2026-12-08T17:45:37+00:00",
  "kind": "issues",
  "records": [
+  {
+   "closed_at": null,
+   "created_at": "2026-12-07T23:26:11Z",
+   "id": 730,
+   "label_events": [
+    {
+     "at": "2026-12-07T23:26:13Z",
+     "event": "labeled",
+     "label": "needs-triage"
+    },
+    {
+     "at": "2026-12-07T23:26:13Z",
+     "event": "labeled",
+     "label": "priority:p1"
+    }
+   ],
+   "labels": [
+    "needs-triage",
+    "priority:p1"
+   ],
+   "state": "open",
+   "title": "[codeql] go/clear-text-logging: Clear-text logging of sensitive information (relay/channel/failover.go:243)",
+   "updated_at": "2026-12-07T23:26:11Z"
+  },
+  {
+   "closed_at": null,
+   "created_at": "2026-12-07T23:26:09Z",
+   "id": 729,
+   "label_events": [
+    {
+     "at": "2026-12-07T23:26:10Z",
+     "event": "labeled",
+     "label": "needs-triage"
+    },
+    {
+     "at": "2026-12-07T23:26:10Z",
+     "event": "labeled",
+     "label": "priority:p1"
+    }
+   ],
+   "labels": [
+    "needs-triage",
+    "priority:p1"
+   ],
+   "state": "open",
+   "title": "[codeql] go/clear-text-logging: Clear-text logging of sensitive information (relay/channel/channel.go:1125)",
+   "updated_at": "2026-12-07T23:26:09Z"
+  },
+  {
+   "closed_at": null,
+   "created_at": "2026-12-07T23:26:06Z",
+   "id": 728,
+   "label_events": [
+    {
+     "at": "2026-12-07T23:26:07Z",
+     "event": "labeled",
+     "label": "needs-triage"
+    },
+    {
+     "at": "2026-12-07T23:26:07Z",
+     "event": "labeled",
+     "label": "priority:p1"
+    }
+   ],
+   "labels": [
+    "needs-triage",
+    "priority:p1"
+   ],
+   "state": "open",
+   "title": "[codeql] go/clear-text-logging: Clear-text logging of sensitive information (relay/channel/channel.go:775)",
+   "updated_at": "2026-12-07T23:26:06Z"
+  },
+  {
+   "closed_at": null,
+   "created_at": "2026-12-07T23:26:03Z",
+   "id": 727,
+   "label_events": [
+    {
+     "at": "2026-12-07T23:26:05Z",
+     "event": "labeled",
+     "label": "needs-triage"
+    },
+    {
+     "at": "2026-12-07T23:26:05Z",
+     "event": "labeled",
+     "label": "priority:p1"
+    }
+   ],
+   "labels": [
+    "needs-triage",
+    "priority:p1"
+   ],
+   "state": "open",
+   "title": "[codeql] go/clear-text-logging: Clear-text logging of sensitive information (relay/channel/channel.go:763)",
+   "updated_at": "2026-12-07T23:26:03Z"
+  },
+  {
+   "closed_at": null,
+   "created_at": "2026-12-07T23:26:00Z",
+   "id": 726,
+   "label_events": [
+    {
+     "at": "2026-12-07T23:26:02Z",
+     "event": "labeled",
+     "label": "needs-triage"
+    },
+    {
+     "at": "2026-12-07T23:26:02Z",
+     "event": "labeled",
+     "label": "priority:p1"
+    }
+   ],
+   "labels": [
+    "needs-triage",
+    "priority:p1"
+   ],
+   "state": "open",
+   "title": "[codeql] go/clear-text-logging: Clear-text logging of sensitive information (relay/channel/channel.go:713)",
+   "updated_at": "2026-12-07T23:26:00Z"
+  },
   {
    "closed_at": null,
    "created_at": "2026-11-30T22:58:43Z",

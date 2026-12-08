@@ -1,6 +1,6 @@
 {
  "detail": null,
- "fetched_at": "2026-12-07T18:36:03+00:00",
+ "fetched_at": "2026-12-08T17:45:46+00:00",
  "kind": "scorecard",
  "records": [
   {
@@ -24,9 +24,9 @@
     "Token-Permissions": 10,
     "Vulnerabilities": 0
    },
-   "commit": "926e05009c0d814a81e0c4e89cadf884467da1e6",
-   "date": "2026-12-05T09:24:14Z",
-   "id": "2026-12-05T09:24:14Z",
+   "commit": "205574be0c08e8ac4ff082204a213e592a722130",
+   "date": "2026-12-07T21:24:39Z",
+   "id": "2026-12-07T21:24:39Z",
    "score": 7.5
   }
  ],

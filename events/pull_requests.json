@@ -1,6 +1,6 @@
 {
  "detail": null,
- "fetched_at": "2026-12-07T18:32:56+00:00",
+ "fetched_at": "2026-12-08T17:42:34+00:00",
  "kind": "pull_requests",
  "records": [
   {
@@ -1686,7 +1686,7 @@
    "author": "Dionmm",
    "author_type": "User",
    "changed_files": 1,
-   "closed_at": null,
+   "closed_at": "2026-12-07T21:24:22Z",
    "created_at": "2026-10-31T22:38:39Z",
    "deletions": 0,
    "files": [
@@ -1694,9 +1694,9 @@
    ],
    "head_ref": "docs/stream-classification-spec",
    "id": 615,
-   "merged_at": null,
+   "merged_at": "2026-12-07T21:24:22Z",
    "title": "docs(spec): stream classification and quality-ordered failover",
-   "updated_at": "2026-11-11T19:10:00Z"
+   "updated_at": "2026-12-07T21:24:24Z"
   },
   {
    "additions": 1425,
