@@ -1,3 +1,5 @@
+import json
+
 from django.test import SimpleTestCase
 
 from apps.channels.utils import coerce_channel_profile_ids
@@ -34,3 +36,9 @@ class CoerceChannelProfileIdsTests(SimpleTestCase):
     def test_wraps_lone_scalar_id(self):
         result = coerce_channel_profile_ids({"channel_profile_ids": "5"})
         self.assertEqual(result["channel_profile_ids"], [5])
+
+    def test_drops_infinite_and_overflowing_entries(self):
+        # json.loads reads 1e999 as inf, and int(inf) raises OverflowError (#362).
+        ids = [json.loads("1e999"), float("-inf"), float("nan"), "4", 5]
+        result = coerce_channel_profile_ids({"channel_profile_ids": ids})
+        self.assertEqual(result["channel_profile_ids"], [4, 5])

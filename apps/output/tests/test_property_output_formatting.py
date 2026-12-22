@@ -38,13 +38,12 @@ hyp_settings.register_profile(
 )
 hyp_settings.load_profile("dispatcharr-ci")
 
-# Values a JSONField can hold. Floats are finite: PostgreSQL jsonb rejects NaN and
-# Infinity, and DRF's JSON parser refuses the NaN/Infinity tokens. One gap: json.loads
-# reads the literal 1e999 as inf, and coerce_channel_profile_ids then raises
-# OverflowError (plan I finding F-8), so finite floats are also that finding's exclusion.
+# Values a JSONField can hold, plus the infinite floats a JSON number can still reach:
+# json.loads reads the literal 1e999 as inf (plan I finding F-8, #362). NaN stays out:
+# PostgreSQL jsonb rejects it and hypothesis cannot shrink it.
 json_values = st.recursive(
     st.none() | st.booleans() | st.integers(-(10**6), 10**6)
-    | st.floats(allow_nan=False, allow_infinity=False, width=32) | st.text(max_size=10),
+    | st.floats(allow_nan=False, allow_infinity=True, width=32) | st.text(max_size=10),
     lambda children: st.lists(children, max_size=4)
     | st.dictionaries(st.text(max_size=6), children, max_size=4),
     max_leaves=12,
@@ -122,6 +121,7 @@ class CoerceChannelProfileIdsProperties(SimpleTestCase):
         self.addCleanup(patcher.stop)
 
     @given(value=json_values)
+    @example(value=[float("inf")])  # json.loads("1e999")
     def test_any_json_value_returns_a_dict_with_int_ids(self, value):
         result = coerce_channel_profile_ids(value)
         self.assertIsInstance(result, dict)
@@ -130,13 +130,14 @@ class CoerceChannelProfileIdsProperties(SimpleTestCase):
 
     @given(props=json_dicts, ids=st.lists(json_values, max_size=5))
     @example(props={}, ids=["3", 4, "x", None, 2.0])  # the UI MultiSelect sends strings
+    @example(props={}, ids=[float("inf"), -float("inf"), "7"])  # json.loads("1e999") -> inf
     def test_ids_are_the_int_convertible_items_in_order(self, props, ids):
         props = dict(props, channel_profile_ids=ids)
         expected = []
         for item in ids:  # independent oracle: exactly what int() accepts
             try:
                 expected.append(int(item))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
         result = coerce_channel_profile_ids(props)
         self.assertEqual(result["channel_profile_ids"], expected)

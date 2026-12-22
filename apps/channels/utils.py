@@ -37,7 +37,9 @@ def coerce_channel_profile_ids(custom_properties):
     for item in raw:
         try:
             ids.append(int(item))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: json.loads reads 1e999 (or an infinite float) as inf,
+            # which int() cannot convert; drop it like any other unparseable id.
             continue
     props["channel_profile_ids"] = ids
     return props
