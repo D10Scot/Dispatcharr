@@ -1,8 +1,27 @@
 {
  "detail": null,
- "fetched_at": "2026-12-21T14:20:03+00:00",
+ "fetched_at": "2026-12-22T13:31:52+00:00",
  "kind": "pull_requests",
  "records": [
+  {
+   "additions": 18,
+   "author": "Beehtrix",
+   "author_type": "User",
+   "changed_files": 3,
+   "closed_at": null,
+   "created_at": "2026-12-22T06:54:45Z",
+   "deletions": 7,
+   "files": [
+    "apps/channels/tests/test_coerce_channel_profile_ids.py",
+    "apps/channels/utils.py",
+    "apps/output/tests/test_property_output_formatting.py"
+   ],
+   "head_ref": "fix/coerce-profile-ids-overflow-362",
+   "id": 741,
+   "merged_at": null,
+   "title": "fix(channels): drop overflowing profile ids instead of raising OverflowError",
+   "updated_at": "2026-12-22T06:54:45Z"
+  },
   {
    "additions": 1006,
    "author": "Dionmm",
