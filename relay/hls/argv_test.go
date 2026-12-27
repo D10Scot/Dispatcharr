@@ -179,9 +179,9 @@ func TestTheArgv(t *testing.T) {
 	sw := PlanGeneration(o, probe, EngineSoftware)
 	got := argvString(o, sw)
 	for _, want := range []string{
-		"-hide_banner -loglevel warning -nostats -fflags +genpts+discardcorrupt -probesize 3000000 -analyzeduration 3000000 -f mpegts -i pipe:0 -map 0:v:0",
+		"-hide_banner -loglevel warning -nostats -filter_threads 2 -threads:v 6 -fflags +genpts+discardcorrupt -probesize 3000000 -analyzeduration 3000000 -f mpegts -i pipe:0 -map 0:v:0",
 		"-vf bwdif=mode=send_field:deint=interlaced,scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=50/1,format=yuv420p",
-		"-c:v libx264 -preset veryfast -tune zerolatency -profile:v high -level:v 4.2 -b:v 6000000 -maxrate 8000000 -bufsize 8000000 -g 100 -keyint_min 100 -sc_threshold 0",
+		"-c:v libx264 -preset veryfast -tune zerolatency -profile:v high -level:v 4.2 -b:v 6000000 -maxrate 8000000 -bufsize 8000000 -g 100 -keyint_min 100 -sc_threshold 0 -threads:v 4",
 		"-force_key_frames expr:gte(t,n_forced*2) -f mp4 -movflags frag_keyframe+delay_moov+default_base_moof+negative_cts_offsets pipe:1",
 		"-map 0:i:0x301 -c:a aac -ac 2 -b:a 160000 -f mp4 -movflags frag_keyframe+delay_moov+default_base_moof -frag_duration 200000 pipe:3",
 		"-map 0:i:0x302 -c:a copy -f mp4 -movflags frag_keyframe+delay_moov+default_base_moof -frag_duration 200000 pipe:4",
@@ -202,7 +202,7 @@ func TestTheArgv(t *testing.T) {
 	qsv := PlanGeneration(o, probe, EngineQSV)
 	got = argvString(o, qsv)
 	for _, want := range []string{
-		"-init_hw_device qsv=hw:/dev/dri/renderD128 -filter_hw_device hw -fflags",
+		"-init_hw_device qsv=hw:/dev/dri/renderD128 -filter_hw_device hw -filter_threads 2 -threads:v 6 -fflags",
 		",fps=50/1,format=nv12,hwupload=extra_hw_frames=64",
 		"-c:v h264_qsv -preset veryfast -profile:v high -level 42 -b:v 6000000 -maxrate 8000000 -bufsize 8000000 -g 100 -idr_interval 0 -forced_idr 1",
 	} {
@@ -229,6 +229,28 @@ func TestTheArgv(t *testing.T) {
 	e2, _ := Decide(Probe{Video: v, Audio: []Audio{aud("0x601", "eac3", 2)}})
 	if got := argvString(e2, PlanGeneration(e2, Probe{Video: v, Audio: []Audio{aud("0x9", "mp2", 2)}}, EngineSoftware)); !strings.Contains(got, "-c:a eac3 -ac 2 -b:a 256000") {
 		t.Errorf("the 2.0 E-AC-3 encode argv:\n%s", got)
+	}
+}
+
+// A copied video has no decoder, filter or encoder to cap, so its argv carries
+// none of the caps, and a Quick Sync encode carries only the decoder's and the
+// filter's.
+func TestTheThreadCapsFollowWhatTheGenerationRuns(t *testing.T) {
+	t.Parallel()
+	probe := Probe{Video: video(3840, 2160, Rational{50, 1}, FieldProgressive)}
+	o, _ := Decide(probe)
+	for _, c := range []struct {
+		name string
+		plan Plan
+		want int
+	}{
+		{"software", Plan{Engine: EngineSoftware}, 3},
+		{"qsv", Plan{Engine: EngineQSV}, 2},
+		{"copy", Plan{Engine: EngineCopy, VideoCopy: true}, 0},
+	} {
+		if got := strings.Count(argvString(o, c.plan), "threads"); got != c.want {
+			t.Errorf("%s: %d thread caps, want %d: %s", c.name, got, c.want, argvString(o, c.plan))
+		}
 	}
 }
 

@@ -574,6 +574,7 @@ inline:
 ```
 ffmpeg -hide_banner -loglevel warning -nostats
   -init_hw_device qsv=hw:/dev/dri/renderD128 -filter_hw_device hw          # software: omitted
+  -filter_threads 2 -threads:v 6                                           # the thread caps: R121
   -fflags +genpts+discardcorrupt
   -probesize 3000000 -analyzeduration 3000000 -f mpegts -i pipe:0          # the probe's bound (R30);
                                                                            # 5000000 / 8000000 after a re-probe
@@ -585,6 +586,7 @@ ffmpeg -hide_banner -loglevel warning -nostats
        -b:v B -maxrate M -bufsize M -g G -idr_interval 0 -forced_idr 1     #   -preset veryfast -tune zerolatency
        -force_key_frames "expr:gte(t,n_forced*2)"                          #   -profile:v high -level:v 4.2
                                                                            #   -g G -keyint_min G -sc_threshold 0
+                                                                           #   -threads:v 4
   -f mp4 -movflags frag_keyframe+delay_moov+default_base_moof+negative_cts_offsets pipe:1
   [-map <aac source> -c:a aac -ac 2 -b:a 160k
    -f mp4 -movflags frag_keyframe+delay_moov+default_base_moof -frag_duration 200000 pipe:3]
@@ -2801,6 +2803,25 @@ Changelog. The rulings of **2026-10-03** (owner, the 4b grilling session) amend 
   request until it is forgotten, by the existing expiry 300 s after it stopped, and 403 after that.
   This replaces "410 once" everywhere in this spec and in the parity rows it names; 4b-0 changes
   the tests that pin it.
+- **R121** (orchestrator, 2026-12-27). An **encoded** generation caps its thread pools: the video
+  decoder at 6 (`-threads:v 6`, an input option), the filters at 2 (`-filter_threads 2`) and libx264
+  at 4 (`-threads:v 4`). A copied generation carries none, and hevc_qsv, h264_qsv and libx265 keep
+  their own defaults. ffmpeg otherwise sizes each pool from the host's cores. Measured on the pinned
+  production ffmpeg 9.0.2 (arm64 manifest, 14 cores, a heavily loaded host) with a 12 s, 8 Mb/s,
+  2160p50 HEVC Main 10 source; baseline and candidate ran at once in one container, so both saw the
+  same contention (baseline against itself: +0.2 % ± 0.3 s.e.):
+
+  | | CPU time | Resident memory |
+  |---|---|---|
+  | Software argv, as fast as possible (8 pairs) | -11.1 % ± 0.6 | 941 to 600 MB |
+  | Software argv, paced at real time (17 pairs over three runs: -11.2, -9.9 and -10.2 %) | -10.4 % | 893 to 580 MB |
+  | Decode and filter only, the part a Quick Sync host runs on the CPU (7 pairs) | -11.1 % ± 0.8 | 843 to 530 MB |
+
+  VMAF (4K model, output upscaled to the source) rose from 81.2 to 81.9 at the same bitrate, because
+  libx264 cuts fewer slices. Instructions retired fell only 1.5 %, so the CPU saving is cache and
+  scheduling cost and may differ on another host: **neither amd64 nor Quick Sync was measured**.
+  Rejected here: `flags=area` scaling (a further 5 to 6 points of CPU, but VMAF 80.8) and
+  `flags=bilinear` (VMAF 73.5).
 
 Apple rules cited above are from Apple's *HLS Authoring Specification for Apple Devices* (revised
 2025-04-30), as summarised in the research that preceded this spec:

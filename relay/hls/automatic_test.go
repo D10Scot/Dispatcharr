@@ -314,7 +314,7 @@ func TestTheHEVCFamilyArgv(t *testing.T) {
 	out, _ := DecideFor(hevc, ModeAutomatic)
 	mpeg2 := copyProbe(func(p *Probe) { p.Video.Codec, p.Video.Profile = "mpeg2video", "Main" })
 	prefix := "-hide_banner -loglevel warning -nostats "
-	in := "-fflags +genpts+discardcorrupt -probesize 3000000 -analyzeduration 3000000 -f mpegts -i pipe:0 -map 0:v:0 "
+	in := "-filter_threads 2 -threads:v 6 -fflags +genpts+discardcorrupt -probesize 3000000 -analyzeduration 3000000 -f mpegts -i pipe:0 -map 0:v:0 "
 	tail := " -force_key_frames expr:gte(t,n_forced*2) -f mp4 -movflags frag_keyframe+delay_moov+default_base_moof+negative_cts_offsets pipe:1" +
 		" -map 0:i:0x101 -c:a copy -bsf:a aac_adtstoasc -f mp4 -movflags frag_keyframe+delay_moov+default_base_moof -frag_duration 200000 pipe:3"
 	software := prefix + in + "-vf scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,fps=25/1,format=yuv420p" +
