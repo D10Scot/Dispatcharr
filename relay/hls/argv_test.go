@@ -232,6 +232,47 @@ func TestTheArgv(t *testing.T) {
 	}
 }
 
+// Spec R121: a thread ceiling is in the argv only where it is below the count
+// ffmpeg would choose from the host's CPUs (one more than the CPUs for the
+// decoder and the filters, the CPUs for libx264), and only for what the
+// generation runs: a copied video has nothing to cap, and Quick Sync and
+// libx265 encodes have no libx264.
+func TestAThreadCeilingNeverRaisesFFmpegsOwnCount(t *testing.T) {
+	t.Parallel()
+	const decoder, filters, x264 = " -threads:v 6 -fflags", " -filter_threads 2 ", " -sc_threshold 0 -threads:v 4 "
+	software, qsv, copied := Plan{Engine: EngineSoftware}, Plan{Engine: EngineQSV}, Plan{Engine: EngineCopy, VideoCopy: true}
+	o, _ := Decide(Probe{Video: video(3840, 2160, Rational{50, 1}, FieldProgressive)})
+	for _, c := range []struct {
+		name string
+		plan Plan
+		cpus int
+		want []string
+	}{
+		{"CPUs unknown", software, 0, nil},
+		{"software, 1 CPU", software, 1, nil},
+		{"software, 2 CPUs", software, 2, []string{filters}},
+		{"software, 4 CPUs", software, 4, []string{filters}},
+		{"software, 5 CPUs", software, 5, []string{filters, x264}},
+		{"software, 6 CPUs", software, 6, []string{filters, x264, decoder}},
+		{"software, 14 CPUs", software, 14, []string{filters, x264, decoder}},
+		{"qsv, 5 CPUs", qsv, 5, []string{filters}},
+		{"qsv, 14 CPUs", qsv, 14, []string{filters, decoder}},
+		{"libx265, 14 CPUs", Plan{Engine: EngineSoftware, Family: FamilyHEVC}, 14, []string{filters, decoder}},
+		{"copy, 14 CPUs", copied, 14, nil},
+	} {
+		c.plan.CPUs = c.cpus
+		got := argvString(o, c.plan)
+		for _, option := range []string{decoder, filters, x264} {
+			if has, want := strings.Contains(got, option), slices.Contains(c.want, option); has != want {
+				t.Errorf("%s: carries %q = %v, want %v:\n%s", c.name, option, has, want, got)
+			}
+		}
+		if n := strings.Count(got, "threads"); n != len(c.want) {
+			t.Errorf("%s: %d thread options, want %d:\n%s", c.name, n, len(c.want), got)
+		}
+	}
+}
+
 // Parity: a non-qualifying audio stream is not mapped. The declared-but-empty
 // AC-3 PID declares no rendition and appears nowhere in the argv.
 func TestANonQualifyingAudioStreamIsNotMapped(t *testing.T) {

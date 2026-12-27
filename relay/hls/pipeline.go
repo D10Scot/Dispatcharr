@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -143,6 +144,10 @@ type Config struct {
 	StartupStallTimeout time.Duration
 	// SourceStartWait overrides the package's SourceStartWait, for tests.
 	SourceStartWait time.Duration
+	// CPUs is what the thread ceilings are judged against (Plan.CPUs);
+	// runtime.NumCPU when zero. Like ffmpeg, that counts the CPUs this process
+	// may run on, not the machine's.
+	CPUs int
 	// Command maps a Spawn to the command and argv actually run. Nil runs
 	// FFmpeg with the built argv; the stand-in tests replace it.
 	Command func(Spawn) (string, []string)
@@ -859,6 +864,10 @@ func (p *Pipeline) attempt(ctx context.Context, gen, n int, start uint64, probe 
 		plan = PlanGeneration(out, probe, engine)
 	}
 	plan.Input = bound
+	plan.CPUs = p.cfg.CPUs
+	if plan.CPUs == 0 {
+		plan.CPUs = runtime.NumCPU()
+	}
 	p.mu.Lock()
 	p.engine = plan.Engine
 	p.mu.Unlock()

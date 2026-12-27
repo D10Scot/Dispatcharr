@@ -574,6 +574,7 @@ inline:
 ```
 ffmpeg -hide_banner -loglevel warning -nostats
   -init_hw_device qsv=hw:/dev/dri/renderD128 -filter_hw_device hw          # software: omitted
+  [-filter_threads 2] [-threads:v 6]                                       # thread ceilings, by CPU count: R121
   -fflags +genpts+discardcorrupt
   -probesize 3000000 -analyzeduration 3000000 -f mpegts -i pipe:0          # the probe's bound (R30);
                                                                            # 5000000 / 8000000 after a re-probe
@@ -585,6 +586,7 @@ ffmpeg -hide_banner -loglevel warning -nostats
        -b:v B -maxrate M -bufsize M -g G -idr_interval 0 -forced_idr 1     #   -preset veryfast -tune zerolatency
        -force_key_frames "expr:gte(t,n_forced*2)"                          #   -profile:v high -level:v 4.2
                                                                            #   -g G -keyint_min G -sc_threshold 0
+                                                                           #   [-threads:v 4]
   -f mp4 -movflags frag_keyframe+delay_moov+default_base_moof+negative_cts_offsets pipe:1
   [-map <aac source> -c:a aac -ac 2 -b:a 160k
    -f mp4 -movflags frag_keyframe+delay_moov+default_base_moof -frag_duration 200000 pipe:3]
@@ -605,8 +607,8 @@ ffmpeg -hide_banner -loglevel warning -nostats
   is then 60 or 120 frames, and `EXTINF` is 2.002 s rather than 2.000 s. That is within
   4a-1a's "2.000 s ± one frame" and within Apple 7.7.
 - Bitrate `B` / `M`: height ≥ 1080 is 6 / 8 Mb/s; ≥ 720 is 4 / 5 Mb/s; otherwise 2.5 / 3 Mb/s.
-- The software variant is the shape M4 ran (Appendix B), with `-nostats` added and the audio maps
-  generalised.
+- The software variant is the shape M4 ran (Appendix B), with `-nostats` and R121's thread
+  ceilings added and the audio maps generalised.
 - **The video output carries `+negative_cts_offsets`** (amended by R31). With B-frames (h264_qsv's
   default, and any copied source's) ffmpeg's mp4 muxer otherwise shifts the track by its reorder
   delay and records the shift as the edit list's `media_time` (measured, libx264 `-bf 2` from a
@@ -2801,6 +2803,30 @@ Changelog. The rulings of **2026-10-03** (owner, the 4b grilling session) amend 
   request until it is forgotten, by the existing expiry 300 s after it stopped, and 403 after that.
   This replaces "410 once" everywhere in this spec and in the parity rows it names; 4b-0 changes
   the tests that pin it.
+- **R121** (orchestrator, 2026-12-27). An **encoded** generation has thread ceilings: 6 for the
+  video decoder (`-threads:v 6`, an input option), 2 for the filters (`-filter_threads 2`) and 4 for
+  libx264 (`-threads:v 4`). Each is in the argv **only where it is below the count ffmpeg would choose
+  itself** from the CPUs the process may run on: one more than the CPUs for the decoder (so from 6
+  CPUs) and for the filters (from 2), and the CPUs for libx264 (from 5). A fixed count would raise the
+  decoder's threads on a small host, and its memory by 17 % at 4 CPUs (measured in review). A copied
+  generation carries none; h264_qsv, hevc_qsv and libx265 keep their own encoder defaults.
+
+  Measured on the pinned production ffmpeg 9.0.2 (arm64 manifest) with an 8 Mb/s 2160p50 HEVC Main 10
+  source paced at real time. The 14-CPU row is the mean of the reviewers' 54 logged pairs: 34 with
+  baseline and candidate run at once in one container (-8.0 % over 28, -9.3 % over 6) and 20 with one
+  after the other (-12.0 % over 8, -9.4 % over 12). The author's 17 unlogged pairs, run at once, gave
+  -10.4 %. The 8-CPU row is a reviewer's:
+
+  | CPUs | CPU time | Resident memory |
+  |---|---|---|
+  | 14 | -9.0 % ± 0.8 s.e. | -35 % (about 900 to 585 MB) |
+  | 8 | -2 to -5 % (3 pairs) | 756 to 589 MB |
+
+  **So the CPU saving needs a many-core host.** At 14 CPUs, decode and filter alone, the part a Quick
+  Sync host runs on the CPU, saved 11.1 % and 843 to 530 MB. VMAF (4K model, output upscaled to the
+  source) rose from 81.2 to 81.9 at the same bitrate, because libx264 cuts fewer slices. **Neither
+  amd64 nor Quick Sync was measured.** Rejected: `flags=area` scaling (a further 5 to 6 points of CPU,
+  but VMAF 80.8) and `flags=bilinear` (VMAF 73.5).
 
 Apple rules cited above are from Apple's *HLS Authoring Specification for Apple Devices* (revised
 2025-04-30), as summarised in the research that preceded this spec:

@@ -291,6 +291,21 @@ func TestRealThe1080iFixtureGivesAligned2sSegmentsOnThreeRenditions(t *testing.T
 	}
 }
 
+// Spec R121: with every ceiling in force, whatever the host, the real encoder
+// still cuts 2 s segments from an interlaced source.
+func TestRealEveryThreadCeilingKeepsTheGrid(t *testing.T) {
+	t.Parallel()
+	r := runRealWith(t, func(c *Config) { c.CPUs = 14 }, seconds(fixture(t, "h264-1080i-aac-ac3"), 6))
+	r.ok(t)
+	argv := joinArgs(r.spawnsOf(0)[0].Argv)
+	for _, want := range []string{" -filter_threads 2 -threads:v 6 ", " -sc_threshold 0 -threads:v 4 "} {
+		if !strings.Contains(argv, want) {
+			t.Fatalf("the argv lacks %q, so this run did not have every ceiling:\n%s", want, argv)
+		}
+	}
+	assertSegmentsAre(t, r, 2, 1.0/50)
+}
+
 // PR #529 review (thread on segmenter.go:233): the segment grid does NOT
 // need the video's StartOffset to be 0. Joined mid-GOP, the encoder's first
 // frame is a keyframe at its own t = 0 and -force_key_frames puts the next
