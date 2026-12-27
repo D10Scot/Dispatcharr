@@ -234,9 +234,9 @@ func TestTheArgv(t *testing.T) {
 
 // Spec R121: a thread ceiling is in the argv only where it is below the count
 // ffmpeg would choose from the host's CPUs (one more than the CPUs for the
-// decoder, the CPUs for the filters and libx264), and only for what the
-// generation runs: a copied video has nothing to cap, and Quick Sync has no
-// libx264.
+// decoder and the filters, the CPUs for libx264), and only for what the
+// generation runs: a copied video has nothing to cap, and Quick Sync and
+// libx265 encodes have no libx264.
 func TestAThreadCeilingNeverRaisesFFmpegsOwnCount(t *testing.T) {
 	t.Parallel()
 	const decoder, filters, x264 = " -threads:v 6 -fflags", " -filter_threads 2 ", " -sc_threshold 0 -threads:v 4 "
@@ -249,14 +249,15 @@ func TestAThreadCeilingNeverRaisesFFmpegsOwnCount(t *testing.T) {
 		want []string
 	}{
 		{"CPUs unknown", software, 0, nil},
-		{"software, 2 CPUs", software, 2, nil},
-		{"software, 3 CPUs", software, 3, []string{filters}},
+		{"software, 1 CPU", software, 1, nil},
+		{"software, 2 CPUs", software, 2, []string{filters}},
 		{"software, 4 CPUs", software, 4, []string{filters}},
 		{"software, 5 CPUs", software, 5, []string{filters, x264}},
 		{"software, 6 CPUs", software, 6, []string{filters, x264, decoder}},
 		{"software, 14 CPUs", software, 14, []string{filters, x264, decoder}},
 		{"qsv, 5 CPUs", qsv, 5, []string{filters}},
 		{"qsv, 14 CPUs", qsv, 14, []string{filters, decoder}},
+		{"libx265, 14 CPUs", Plan{Engine: EngineSoftware, Family: FamilyHEVC}, 14, []string{filters, decoder}},
 		{"copy, 14 CPUs", copied, 14, nil},
 	} {
 		c.plan.CPUs = c.cpus

@@ -2807,18 +2807,18 @@ Changelog. The rulings of **2026-10-03** (owner, the 4b grilling session) amend 
   video decoder (`-threads:v 6`, an input option), 2 for the filters (`-filter_threads 2`) and 4 for
   libx264 (`-threads:v 4`). Each is in the argv **only where it is below the count ffmpeg would choose
   itself** from the CPUs the process may run on: one more than the CPUs for the decoder (so from 6
-  CPUs), the CPUs for the filters (from 3) and for libx264 (from 5). A fixed count would raise the
+  CPUs) and for the filters (from 2), and the CPUs for libx264 (from 5). A fixed count would raise the
   decoder's threads on a small host, and its memory by 17 % at 4 CPUs (measured in review). A copied
   generation carries none; h264_qsv, hevc_qsv and libx265 keep their own encoder defaults.
 
   Measured on the pinned production ffmpeg 9.0.2 (arm64 manifest) with an 8 Mb/s 2160p50 HEVC Main 10
-  source paced at real time. The 14-CPU row is the author's, with baseline and candidate run at once
-  in one container, and two reviewers' separate runs agreed (about -9 % CPU, -33 to -35 % memory). The
-  8-CPU row is a reviewer's:
+  source paced at real time. At 14 CPUs the author ran baseline and candidate at once in one container
+  (17 pairs, -10.4 %, summaries only), and the reviewers' logged runs, one at a time, averaged -8.0 %
+  (28 runs) and -9.3 % (6 runs). The 8-CPU row is a reviewer's:
 
   | CPUs | CPU time | Resident memory |
   |---|---|---|
-  | 14 | -10.4 % (17 pairs) | 893 to 580 MB |
+  | 14 | -8 to -10 % | 893 to 580 MB |
   | 8 | -2 to -5 % (3 pairs) | 756 to 589 MB |
 
   **So the CPU saving needs a many-core host.** At 14 CPUs, decode and filter alone, the part a Quick

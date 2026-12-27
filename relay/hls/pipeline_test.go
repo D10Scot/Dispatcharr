@@ -188,17 +188,20 @@ func TestAGenerationThatDiesBeforeItsFirstSegmentIsRetriedOnceThenFails(t *testi
 }
 
 // Spec R121: the pipeline judges the thread ceilings against its CPU count,
-// and against the process's own when none is configured.
+// and against the process's own when none is configured. That last case reads
+// the filter ceiling, which applies from 2 CPUs, so it proves the default on any
+// host with more than one.
 func TestThePipelineCapsThreadsForItsCPUs(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
 		name       string
 		configured int
+		option     string
 		capped     bool
 	}{
-		{"14 CPUs", 14, true},
-		{"2 CPUs", 2, false},
-		{"the process's own", 0, runtime.NumCPU() > maxX264Threads},
+		{"14 CPUs", 14, " -sc_threshold 0 -threads:v 4 ", true},
+		{"4 CPUs", 4, " -sc_threshold 0 -threads:v 4 ", false},
+		{"the process's own", 0, " -filter_threads 2 ", runtime.NumCPU() >= 2},
 	} {
 		h := newHarness(t)
 		initOnly := file(t, "v.mp4", videoInit(0))
@@ -209,8 +212,8 @@ func TestThePipelineCapsThreadsForItsCPUs(t *testing.T) {
 		h.mu.Lock()
 		argv := joinArgs(h.spawns[0].Argv)
 		h.mu.Unlock()
-		if got := strings.Contains(argv, " -sc_threshold 0 -threads:v 4 "); got != c.capped {
-			t.Errorf("%s: libx264 capped = %v, want %v:\n%s", c.name, got, c.capped, argv)
+		if got := strings.Contains(argv, c.option); got != c.capped {
+			t.Errorf("%s: carries %q = %v, want %v:\n%s", c.name, c.option, got, c.capped, argv)
 		}
 	}
 }

@@ -425,9 +425,10 @@ func (o Output) Argv(plan Plan, device string) []string {
 		a = append(a, "-init_hw_device", "qsv=hw:"+device, "-filter_hw_device", "hw")
 	}
 	if !plan.VideoCopy {
-		a = append(a, threadCap("-filter_threads", maxFilterThreads, plan.CPUs)...)
-		// Before the input, -threads:v caps the video decoder and not the
-		// encoder. libavcodec's own choice is one thread more than the CPUs.
+		// ffmpeg's own choice is one thread more than the CPUs for the filters
+		// and for the decoder. Before the input, -threads:v caps the video
+		// decoder and not the encoder.
+		a = append(a, threadCap("-filter_threads", maxFilterThreads, plan.CPUs+1)...)
 		a = append(a, threadCap("-threads:v", maxDecoderThreads, plan.CPUs+1)...)
 	}
 	in := plan.Input
