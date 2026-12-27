@@ -270,7 +270,7 @@ measured=2026-12-04
 runs=12
 packages=837a5e4fdc67
 package_count=14
-gomod=a10c0ed0e263
+gomod=0ba91be0dee4
 # PROVENANCE (Phase 4a-1d, R21/R34/R80 -- measured in CI at 9c5ba13b on
 # migration/phase4-4a1d-automatic-profile, 2026-09-29). `missing` below is the
 # WORST of 12 rounds of go-tests.yml (runs 36576424248 to 36585496303): the gate

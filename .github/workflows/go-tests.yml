@@ -222,6 +222,11 @@ jobs:
       # the base image's own accepted practice.
       - name: Install a C toolchain for -race
         run: |
+          # The compiler comes from Ubuntu's own archive. The base image's
+          # packages.redis.io source is dropped first: since December 2026 it
+          # is signed with a key the image does not hold, which fails the whole
+          # `apt-get update`, and this job installs nothing from it.
+          rm -f /etc/apt/sources.list.d/redis.list
           apt-get update
           apt-get install -y --no-install-recommends gcc libc6-dev
 
