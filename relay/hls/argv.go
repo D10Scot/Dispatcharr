@@ -308,6 +308,9 @@ type Plan struct {
 	// Input is the encoder's own input analysis bound: the bound the
 	// generation's probe succeeded with (R30), QuickProbe when zero.
 	Input ProbeBound
+	// CPUs is how many CPUs the process may run on, which is what ffmpeg
+	// sizes its thread pools from. Zero caps nothing.
+	CPUs int
 }
 
 // PlanGeneration fills every declared rendition from this generation's
@@ -393,21 +396,25 @@ const videoFragFlags = fragFlags + "+negative_cts_offsets"
 // so an audio segment is within 0.2 s of its video segment (Apple 7.7).
 const audioFragment = "200000"
 
-// The thread caps of an encoded generation. ffmpeg sizes each pool from the
-// host's cores (up to 16 decoder threads), and on a 4K source that is what
-// the transcode mostly costs: every HEVC frame thread holds its own 4K 10-bit
-// pictures, and every libx264 slice thread adds synchronisation and one more
-// slice per frame. Measured on the production ffmpeg 9.0.2 (arm64, 14 cores)
-// with an 8 Mb/s 2160p50 Main 10 source, paired runs: resident memory 941 MB
-// to 600 MB, CPU time 10 to 11 % lower, VMAF 0.7 higher at the same bitrate (spec
-// R121). The decoder cap is what saves the memory and the libx264 cap most of
-// the CPU. Six decoder threads leave a 40 Mb/s 2160p60 source at 2.8 times
-// real time on that host.
+// The thread ceilings of an encoded generation (spec R121). ffmpeg sizes each
+// pool from the host's CPUs. With many of them a 4K source costs far more
+// memory than it needs, because every decoder frame thread holds its own
+// pictures, and libx264 spends CPU coordinating slices.
 const (
-	decoderThreads = "6"
-	filterThreads  = "2"
-	x264Threads    = "4"
+	maxDecoderThreads = 6
+	maxFilterThreads  = 2
+	maxX264Threads    = 4
 )
+
+// threadCap is option with ceiling as its value when that is fewer threads
+// than automatic, the count ffmpeg would choose itself, and nothing otherwise:
+// on a small host a fixed count would ask for more threads and more memory.
+func threadCap(option string, ceiling, automatic int) []string {
+	if automatic <= ceiling {
+		return nil
+	}
+	return []string{option, strconv.Itoa(ceiling)}
+}
 
 // Argv is the generation's ffmpeg argv (spec § Encoder argv, transcode
 // generation). It carries no input but pipe:0: no lavfi source, nothing that
@@ -418,9 +425,10 @@ func (o Output) Argv(plan Plan, device string) []string {
 		a = append(a, "-init_hw_device", "qsv=hw:"+device, "-filter_hw_device", "hw")
 	}
 	if !plan.VideoCopy {
-		// -threads:v stands before the input, so it caps the video decoder
-		// and not the encoder.
-		a = append(a, "-filter_threads", filterThreads, "-threads:v", decoderThreads)
+		a = append(a, threadCap("-filter_threads", maxFilterThreads, plan.CPUs)...)
+		// Before the input, -threads:v caps the video decoder and not the
+		// encoder. libavcodec's own choice is one thread more than the CPUs.
+		a = append(a, threadCap("-threads:v", maxDecoderThreads, plan.CPUs+1)...)
 	}
 	in := plan.Input
 	if in.Bytes == 0 {
@@ -505,13 +513,12 @@ func (o Output) encoderArgs(plan Plan) []string {
 			"-g", g, "-idr_interval", "0", "-forced_idr", "1",
 		}
 	}
-	return []string{
+	return append([]string{
 		"-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
 		"-profile:v", "high", "-level:v", "4.2",
 		"-b:v", b, "-maxrate", m, "-bufsize", m,
 		"-g", g, "-keyint_min", g, "-sc_threshold", "0",
-		"-threads:v", x264Threads,
-	}
+	}, threadCap("-threads:v", maxX264Threads, plan.CPUs)...)
 }
 
 // filter is the -vf chain: deinterlace when this generation's probe says

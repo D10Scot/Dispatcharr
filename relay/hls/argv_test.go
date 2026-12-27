@@ -179,9 +179,9 @@ func TestTheArgv(t *testing.T) {
 	sw := PlanGeneration(o, probe, EngineSoftware)
 	got := argvString(o, sw)
 	for _, want := range []string{
-		"-hide_banner -loglevel warning -nostats -filter_threads 2 -threads:v 6 -fflags +genpts+discardcorrupt -probesize 3000000 -analyzeduration 3000000 -f mpegts -i pipe:0 -map 0:v:0",
+		"-hide_banner -loglevel warning -nostats -fflags +genpts+discardcorrupt -probesize 3000000 -analyzeduration 3000000 -f mpegts -i pipe:0 -map 0:v:0",
 		"-vf bwdif=mode=send_field:deint=interlaced,scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=50/1,format=yuv420p",
-		"-c:v libx264 -preset veryfast -tune zerolatency -profile:v high -level:v 4.2 -b:v 6000000 -maxrate 8000000 -bufsize 8000000 -g 100 -keyint_min 100 -sc_threshold 0 -threads:v 4",
+		"-c:v libx264 -preset veryfast -tune zerolatency -profile:v high -level:v 4.2 -b:v 6000000 -maxrate 8000000 -bufsize 8000000 -g 100 -keyint_min 100 -sc_threshold 0",
 		"-force_key_frames expr:gte(t,n_forced*2) -f mp4 -movflags frag_keyframe+delay_moov+default_base_moof+negative_cts_offsets pipe:1",
 		"-map 0:i:0x301 -c:a aac -ac 2 -b:a 160000 -f mp4 -movflags frag_keyframe+delay_moov+default_base_moof -frag_duration 200000 pipe:3",
 		"-map 0:i:0x302 -c:a copy -f mp4 -movflags frag_keyframe+delay_moov+default_base_moof -frag_duration 200000 pipe:4",
@@ -202,7 +202,7 @@ func TestTheArgv(t *testing.T) {
 	qsv := PlanGeneration(o, probe, EngineQSV)
 	got = argvString(o, qsv)
 	for _, want := range []string{
-		"-init_hw_device qsv=hw:/dev/dri/renderD128 -filter_hw_device hw -filter_threads 2 -threads:v 6 -fflags",
+		"-init_hw_device qsv=hw:/dev/dri/renderD128 -filter_hw_device hw -fflags",
 		",fps=50/1,format=nv12,hwupload=extra_hw_frames=64",
 		"-c:v h264_qsv -preset veryfast -profile:v high -level 42 -b:v 6000000 -maxrate 8000000 -bufsize 8000000 -g 100 -idr_interval 0 -forced_idr 1",
 	} {
@@ -232,24 +232,42 @@ func TestTheArgv(t *testing.T) {
 	}
 }
 
-// A copied video has no decoder, filter or encoder to cap, so its argv carries
-// none of the caps, and a Quick Sync encode carries only the decoder's and the
-// filter's.
-func TestTheThreadCapsFollowWhatTheGenerationRuns(t *testing.T) {
+// Spec R121: a thread ceiling is in the argv only where it is below the count
+// ffmpeg would choose from the host's CPUs (one more than the CPUs for the
+// decoder, the CPUs for the filters and libx264), and only for what the
+// generation runs: a copied video has nothing to cap, and Quick Sync has no
+// libx264.
+func TestAThreadCeilingNeverRaisesFFmpegsOwnCount(t *testing.T) {
 	t.Parallel()
-	probe := Probe{Video: video(3840, 2160, Rational{50, 1}, FieldProgressive)}
-	o, _ := Decide(probe)
+	const decoder, filters, x264 = " -threads:v 6 -fflags", " -filter_threads 2 ", " -sc_threshold 0 -threads:v 4 "
+	software, qsv, copied := Plan{Engine: EngineSoftware}, Plan{Engine: EngineQSV}, Plan{Engine: EngineCopy, VideoCopy: true}
+	o, _ := Decide(Probe{Video: video(3840, 2160, Rational{50, 1}, FieldProgressive)})
 	for _, c := range []struct {
 		name string
 		plan Plan
-		want int
+		cpus int
+		want []string
 	}{
-		{"software", Plan{Engine: EngineSoftware}, 3},
-		{"qsv", Plan{Engine: EngineQSV}, 2},
-		{"copy", Plan{Engine: EngineCopy, VideoCopy: true}, 0},
+		{"CPUs unknown", software, 0, nil},
+		{"software, 2 CPUs", software, 2, nil},
+		{"software, 3 CPUs", software, 3, []string{filters}},
+		{"software, 4 CPUs", software, 4, []string{filters}},
+		{"software, 5 CPUs", software, 5, []string{filters, x264}},
+		{"software, 6 CPUs", software, 6, []string{filters, x264, decoder}},
+		{"software, 14 CPUs", software, 14, []string{filters, x264, decoder}},
+		{"qsv, 5 CPUs", qsv, 5, []string{filters}},
+		{"qsv, 14 CPUs", qsv, 14, []string{filters, decoder}},
+		{"copy, 14 CPUs", copied, 14, nil},
 	} {
-		if got := strings.Count(argvString(o, c.plan), "threads"); got != c.want {
-			t.Errorf("%s: %d thread caps, want %d: %s", c.name, got, c.want, argvString(o, c.plan))
+		c.plan.CPUs = c.cpus
+		got := argvString(o, c.plan)
+		for _, option := range []string{decoder, filters, x264} {
+			if has, want := strings.Contains(got, option), slices.Contains(c.want, option); has != want {
+				t.Errorf("%s: carries %q = %v, want %v:\n%s", c.name, option, has, want, got)
+			}
+		}
+		if n := strings.Count(got, "threads"); n != len(c.want) {
+			t.Errorf("%s: %d thread options, want %d:\n%s", c.name, n, len(c.want), got)
 		}
 	}
 }

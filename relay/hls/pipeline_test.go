@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -183,6 +184,34 @@ func TestAGenerationThatDiesBeforeItsFirstSegmentIsRetriedOnceThenFails(t *testi
 	logs := h.logs.String()
 	if !strings.Contains(logs, "level=ERROR") || !strings.Contains(logs, "every attempt at a generation exited before its first segment") || !strings.Contains(logs, "stand-in argv:") {
 		t.Fatalf("the failure was not logged at ERROR with the encoder's last stderr lines:\n%s", logs)
+	}
+}
+
+// Spec R121: the pipeline judges the thread ceilings against its CPU count,
+// and against the process's own when none is configured.
+func TestThePipelineCapsThreadsForItsCPUs(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name       string
+		configured int
+		capped     bool
+	}{
+		{"14 CPUs", 14, true},
+		{"2 CPUs", 2, false},
+		{"the process's own", 0, runtime.NumCPU() > maxX264Threads},
+	} {
+		h := newHarness(t)
+		initOnly := file(t, "v.mp4", videoInit(0))
+		p := h.startWith(probeVideoOnly, func(cfg *Config) { cfg.CPUs = c.configured }, func(Spawn) []string {
+			return []string{"--fd-file", relaytest.FDFileArg(1, initOnly), "--exit-code", "1"}
+		})
+		waitDone(t, p, 10*time.Second)
+		h.mu.Lock()
+		argv := joinArgs(h.spawns[0].Argv)
+		h.mu.Unlock()
+		if got := strings.Contains(argv, " -sc_threshold 0 -threads:v 4 "); got != c.capped {
+			t.Errorf("%s: libx264 capped = %v, want %v:\n%s", c.name, got, c.capped, argv)
+		}
 	}
 }
 
