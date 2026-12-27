@@ -2812,13 +2812,14 @@ Changelog. The rulings of **2026-10-03** (owner, the 4b grilling session) amend 
   generation carries none; h264_qsv, hevc_qsv and libx265 keep their own encoder defaults.
 
   Measured on the pinned production ffmpeg 9.0.2 (arm64 manifest) with an 8 Mb/s 2160p50 HEVC Main 10
-  source paced at real time. At 14 CPUs the author ran baseline and candidate at once in one container
-  (17 pairs, -10.4 %, summaries only), and the reviewers' logged runs, one at a time, averaged -8.0 %
-  (28 runs) and -9.3 % (6 runs). The 8-CPU row is a reviewer's:
+  source paced at real time. The 14-CPU row is the mean of the reviewers' 54 logged pairs: 34 with
+  baseline and candidate run at once in one container (-8.0 % over 28, -9.3 % over 6) and 20 with one
+  after the other (-12.0 % over 8, -9.4 % over 12). The author's 17 unlogged pairs, run at once, gave
+  -10.4 %. The 8-CPU row is a reviewer's:
 
   | CPUs | CPU time | Resident memory |
   |---|---|---|
-  | 14 | -8 to -10 % | 893 to 580 MB |
+  | 14 | -9.0 % ± 0.8 s.e. | -35 % (about 900 to 585 MB) |
   | 8 | -2 to -5 % (3 pairs) | 756 to 589 MB |
 
   **So the CPU saving needs a many-core host.** At 14 CPUs, decode and filter alone, the part a Quick
